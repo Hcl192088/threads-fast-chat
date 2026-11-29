@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         threads-fast-chat
 // @namespace    https://local.threads-fast-chat/
-// @version      0.5.30
+// @version      0.5.33
 // @description  Threads 網頁版聊天室加速（支援電腦與 iPhone Safari）：常駐一鍵表情列、🃏 Anki 字卡刷貼文模式（快捷鍵 1~6 選表情 + R 打字回覆 + 0ms 瞬切背景送出）、滑鼠懸停預覽、自動背景預載 0 閃動。
 // @author       Local
 // @match        https://www.threads.com/*
@@ -20,7 +20,7 @@
   'use strict';
 
   // ==================== 設定區 ====================
-  const SCRIPT_VERSION = '0.5.30';
+  const SCRIPT_VERSION = '0.5.33';
   const DEFAULT_EMOJIS = ['❤️', '🤣', '🔥', '👀', '🫠', '👍'];
   const STORAGE_KEYS = {
     fastMode: 'tcf_fast_mode',
@@ -1293,12 +1293,12 @@
         return dialogBtns.find((b) => !b.querySelector('svg[title]')) || dialogBtns[0] || null;
       };
 
-      // 1. 嘗試喚醒 gridcell；若在無滑鼠且讀不到 React props 的手機環境，縮短等待快速進入長按備援
+      // 1. 嘗試喚醒 gridcell；若先前已確認此裝置必須長按，直接略過 hover 等待
       const d2 = msgEl?.firstElementChild?.firstElementChild;
       const hasReactProps = Boolean(d2 && Object.keys(d2).some((k) => k.startsWith('__reactProps$')));
       const hoverWaitMs = !hasReactProps && 'ontouchstart' in window ? 60 : 400;
       let reactBtn = findReactBtn();
-      if (!reactBtn) {
+      if (!reactBtn && !deviceNeedsLongPress) {
         hoverMessageRow(msgEl);
         reactBtn = await waitForElement(findReactBtn, hoverWaitMs, 10);
       }
@@ -1312,12 +1312,14 @@
       const allowFocus = !ankiState.open;
 
       if (reactBtn) {
+        deviceNeedsLongPress = false;
         simulateRealClick(reactBtn, allowFocus);
       } else {
         await triggerLongPressFallback(msgEl, existingMenus);
       }
 
       const menu = await waitForElement(() => findNewReactionMenu(existingMenus), 500, 10);
+      if (menu && !reactBtn) deviceNeedsLongPress = true;
 
       if (!menu) {
         document.documentElement.classList.remove('tcf-hide-native-menu');
@@ -1348,7 +1350,7 @@
         return { ok: false, reason };
       }
 
-      await sleep(20);
+      await sleep(10);
       return { ok: true };
     } catch (err) {
       console.error('[ThreadsFastChat] reaction error:', err);
@@ -3090,7 +3092,7 @@
             <button id="tcf-anki-send-reply" class="tcf-anki-send-btn" type="button">送出回覆 ↵</button>
           </div>
           <div class="tcf-anki-hint">
-            <span>快捷鍵：<strong>1~6</strong> 選表情並下一張 ｜ <strong>R</strong> 打字回覆 ｜ <strong>Space / →</strong> 跳過 ｜ <strong>←</strong> 上一張 ｜ <strong>O</strong> 開原頁</span>
+            <span>快捷鍵：<strong>1~6</strong> 選表情並下一張 ｜ <strong>R</strong> 打字回覆 ｜ <strong>Space / →</strong> 跳過 ｜ <strong>←</strong> 上一張 ｜ <strong>O</strong> 開原頁 ｜ <strong>P</strong> 開原貼文</span>
             <span id="tcf-anki-status"></span>
           </div>
         </div>
@@ -3211,7 +3213,8 @@
       document.addEventListener('keydown', (e) => {
         if (!ankiState.open) return;
         const active = document.activeElement;
-        const isTyping = active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.isContentEditable);
+        const isTyping = active && active.closest('#tcf-anki-modal') &&
+          (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.isContentEditable);
         if (isTyping) return;
 
         if (e.key === 'Escape') {
@@ -3240,9 +3243,10 @@
           document.getElementById('tcf-anki-reply-input')?.focus();
           return;
         }
-        if (e.key === 'o' || e.key === 'O') {
+        if (e.key === 'o' || e.key === 'O' || e.key === 'p' || e.key === 'P') {
           const card = ankiState.deck[ankiState.index];
-          const url = card?.posts?.[0]?.url;
+          const openParent = e.key === 'p' || e.key === 'P' || e.shiftKey;
+          const url = (openParent && getSharedAnkiParentUrl(card)) || card?.posts?.[0]?.url;
           if (url) {
             e.preventDefault();
             window.open(url, '_blank', 'noopener,noreferrer');
@@ -3353,13 +3357,25 @@
     ankiState.deck = filtered;
     const current = filtered[ankiState.index];
     if (!resetIndex && current && current.messageId === prevCardId) {
-      const displayed = (row) => [row.sender, row.text, row.followingText, row.posts, row.reactions, row.doneInSession];
-      if (JSON.stringify(displayed(previousCard)) === JSON.stringify(displayed(current))) {
+      const contentOf = (row) => [row.sender, row.text, row.followingText, row.posts];
+      const badgeOf = (row) => [row.reactions, row.doneInSession];
+      if (JSON.stringify(contentOf(previousCard)) === JSON.stringify(contentOf(current))) {
         updateAnkiProgress(ankiState.index + 1, filtered.length);
+        if (JSON.stringify(badgeOf(previousCard)) !== JSON.stringify(badgeOf(current))) {
+          const badgeEl = document.querySelector('#tcf-anki-card [data-anki-reaction-badge="1"]');
+          if (badgeEl) badgeEl.innerHTML = formatAnkiReactionBadges(current);
+        }
         return;
       }
     }
     renderCurrentAnkiCard(!resetIndex && Boolean(current && current.messageId === prevCardId));
+  }
+
+  function formatAnkiReactionBadges(card) {
+    if (card?.doneInSession) {
+      return `<span class="tcf-anki-done-tag">✅ 本輪已處理 ${escapeHtml((card.reactions || []).join(' '))}</span>`;
+    }
+    return card?.reactions?.length ? `已有表情：${escapeHtml(card.reactions.join(' '))}` : '尚未按表情';
   }
 
   function getSharedAnkiParentUrl(card) {
@@ -3469,7 +3485,7 @@
       const parentHtml = sharedParent ? `
         ${ancestorsHtml}
         <h3>${ancestors.length ? '上層留言' : '原貼文'}</h3>
-        ${renderPostHeader(parentAuthor, parentAvatar, parentUrl, ancestors.length ? '↗ 開啟上層留言' : '↗ 開啟原貼文')}
+        ${renderPostHeader(parentAuthor, parentAvatar, parentUrl, ancestors.length ? '↗ 開啟上層留言 (P)' : '↗ 開啟原貼文 (P)')}
         ${parentText ? `<div class="tcf-anki-text">${escapeHtml(parentText)}</div>` : ''}
         ${renderMediaBlock(parentPreview ? parentPreview.media : sharedParent.media)}
         ${parentUrl && !parentPreview && !parentLoading ? '<div class="tcf-pv-loading">未取得原貼文的完整媒體</div>' : ''}
@@ -3534,11 +3550,7 @@
            </div>`
         : '';
 
-      const reactionBadges = card.doneInSession
-        ? `<span class="tcf-anki-done-tag">✅ 本輪已處理 ${escapeHtml((card.reactions || []).join(' '))}</span>`
-        : card.reactions?.length
-          ? `已有表情：${escapeHtml(card.reactions.join(' '))}`
-          : '尚未按表情';
+      const reactionBadges = formatAnkiReactionBadges(card);
 
       const author = postData.author || primaryPost.author || 'Threads 貼文';
       const postHtml = `
@@ -3565,7 +3577,7 @@
         cardEl.innerHTML = `
         <div class="tcf-anki-chat-meta">
           <span>轉發者：<strong>${escapeHtml(card.sender)}</strong> ${card.text ? `「${escapeHtml(card.text.slice(0, 80))}」` : ''}</span>
-          <span>${reactionBadges}</span>
+          <span data-anki-reaction-badge="1">${reactionBadges}</span>
           <button id="tcf-anki-jump" class="tcf-anki-btn" type="button">跳到聊天室訊息</button>
         </div>
         ${card.followingText ? `
@@ -3720,9 +3732,17 @@
   }
 
   async function jumpToAnkiMessage(card) {
-    if (isLocatingAnkiMessage || isDrainingAnkiQueue || ankiSendQueue.length) {
-      setAnkiStatus('請等目前的定位或背景送出完成');
+    if (isLocatingAnkiMessage) {
+      setAnkiStatus('正在定位中，請稍候');
       return;
+    }
+    if (isDrainingAnkiQueue) {
+      if (pauseAnkiQueueForJump) return;
+      pauseAnkiQueueForJump = true;
+      setAnkiStatus('⏳ 等待目前這筆背景送出後跳轉…');
+      while (isDrainingAnkiQueue) await sleep(40);
+      pauseAnkiQueueForJump = false;
+      if (!ankiState.open || state.currentThreadId !== card.threadId) return;
     }
     const threadId = state.currentThreadId;
     const button = document.getElementById('tcf-anki-scan-7d');
@@ -3817,97 +3837,103 @@
     if (!textbox) throw new Error('找不到聊天室輸入框');
 
     textbox.focus();
-    await sleep(40);
-
-    // 使用 execCommand('insertText') + Lexical beforeinput / paste 備援（相容 iOS Safari）
-    let inserted = false;
     try {
-      inserted = document.execCommand('insertText', false, replyText);
-    } catch {}
-    if (!inserted || !(textbox.textContent || '').includes(replyText)) {
-      textbox.dispatchEvent(
-        new InputEvent('beforeinput', {
-          inputType: 'insertText',
-          data: replyText,
+      await sleep(40);
+
+      // 使用 execCommand('insertText') + Lexical beforeinput / paste 備援（相容 iOS Safari）
+      // Lexical 會 preventDefault 並自行排程更新 DOM，導致 execCommand 回傳 false，因此必須等 DOM 更新並以實際內容判斷是否已插入
+      const hasInsertedReply = () => (textbox.textContent || '').includes(replyText);
+      try {
+        document.execCommand('insertText', false, replyText);
+      } catch {}
+      if (!(await waitForElement(hasInsertedReply, 150, 15))) {
+        textbox.dispatchEvent(
+          new InputEvent('beforeinput', {
+            inputType: 'insertText',
+            data: replyText,
+            bubbles: true,
+            cancelable: true,
+          })
+        );
+        await waitForElement(hasInsertedReply, 150, 15);
+      }
+      if (!hasInsertedReply()) {
+        try {
+          const dt = new DataTransfer();
+          dt.setData('text/plain', replyText);
+          textbox.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+        } catch {}
+        await waitForElement(hasInsertedReply, 150, 15);
+      }
+      if (!(textbox.textContent || '').trim()) {
+        throw new Error('無法將文字填入聊天室輸入框');
+      }
+      await sleep(120);
+
+      // 3. 送出（行動版優先點擊輸入框旁的傳送鈕，找不到再派發 Enter 鍵）
+      const previousIds = hasNative
+        ? new Set(list.items.map((item) => item.as_micg_interface?.message_id))
+        : new Set(Array.from(grid?.querySelectorAll('div[data-message-id^="mid."]') || [], (el) => el.getAttribute('data-message-id')));
+      const findSendBtn = () => {
+        let scope = textbox.parentElement;
+        for (let i = 0; i < 4 && scope; i++, scope = scope.parentElement) {
+          const btns = Array.from(scope.querySelectorAll('[role="button"], button')).filter(
+            (b) => !b.closest('#tcf-anki-modal') && b.getAttribute('aria-disabled') !== 'true' && !b.disabled
+          );
+          const matched = btns.find((b) => {
+            const label = `${b.getAttribute('aria-label') || ''} ${b.textContent || ''}`.trim();
+            return /^(傳送|送出|Send)$/i.test(label) || /傳送|送出|Send/i.test(label);
+          });
+          if (matched) return matched;
+        }
+        return null;
+      };
+      const sendBtn = findSendBtn();
+      if (sendBtn) {
+        sendBtn.click();
+      } else {
+        const enterOpts = {
+          key: 'Enter',
+          code: 'Enter',
+          keyCode: 13,
+          which: 13,
           bubbles: true,
           cancelable: true,
-        })
-      );
-      await sleep(30);
-    }
-    if (!(textbox.textContent || '').includes(replyText)) {
-      try {
-        const dt = new DataTransfer();
-        dt.setData('text/plain', replyText);
-        textbox.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
-      } catch {}
-      await sleep(40);
-    }
-    if (!(textbox.textContent || '').trim()) {
-      throw new Error('無法將文字填入聊天室輸入框');
-    }
-    await sleep(120);
-
-    // 3. 送出（行動版優先點擊輸入框旁的傳送鈕，找不到再派發 Enter 鍵）
-    const previousIds = hasNative
-      ? new Set(list.items.map((item) => item.as_micg_interface?.message_id))
-      : new Set(Array.from(grid?.querySelectorAll('div[data-message-id^="mid."]') || [], (el) => el.getAttribute('data-message-id')));
-    const findSendBtn = () => {
-      let scope = textbox.parentElement;
-      for (let i = 0; i < 4 && scope; i++, scope = scope.parentElement) {
-        const btns = Array.from(scope.querySelectorAll('[role="button"], button')).filter(
-          (b) => !b.closest('#tcf-anki-modal') && b.getAttribute('aria-disabled') !== 'true' && !b.disabled
-        );
-        const matched = btns.find((b) => {
-          const label = `${b.getAttribute('aria-label') || ''} ${b.textContent || ''}`.trim();
-          return /^(傳送|送出|Send)$/i.test(label) || /傳送|送出|Send/i.test(label);
-        });
-        if (matched) return matched;
+        };
+        textbox.dispatchEvent(new KeyboardEvent('keydown', enterOpts));
       }
-      return null;
-    };
-    const sendBtn = findSendBtn();
-    if (sendBtn) {
-      simulateRealClick(sendBtn, !ankiState.open);
-    } else {
-      const enterOpts = {
-        key: 'Enter',
-        code: 'Enter',
-        keyCode: 13,
-        which: 13,
-        bubbles: true,
-        cancelable: true,
-      };
-      textbox.dispatchEvent(new KeyboardEvent('keydown', enterOpts));
-      textbox.dispatchEvent(new KeyboardEvent('keypress', enterOpts));
-      textbox.dispatchEvent(new KeyboardEvent('keyup', enterOpts));
+      const normReply = replyText.replace(/\s+/g, ' ').trim();
+      const confirmed = hasNative
+        ? await waitForElement(() => getNativeHistoryList(grid)?.items.some((item) => {
+            const msg = item.as_micg_interface;
+            if (!msg?.message_id || previousIds.has(msg.message_id)) return false;
+            const native = data.source.get(data.source.get(item.__id)?.as_micg_interface?.__ref);
+            const user = data.source.get(native?.sender?.__ref);
+            if (user?.igid !== data.viewerIgId) return false;
+            const target = data.source.get(native?.replied_to_message?.__ref)?.message_id;
+            const content = data.source.get(native?.content?.__ref)?.text_body;
+            return target === messageId && content?.replace(/\s+/g, ' ').trim() === normReply;
+          }), 4000, 40)
+        : await waitForElement(() => {
+            const msgs = Array.from(grid?.querySelectorAll('div[data-message-id^="mid."]') || []);
+            const matchedNew = msgs.some((el) => {
+              const mid = el.getAttribute('data-message-id');
+              return mid && !previousIds.has(mid) && (el.textContent || '').replace(/\s+/g, ' ').includes(normReply);
+            });
+            return matchedNew || !(textbox.textContent || '').trim();
+          }, 4000, 40);
+      if (!confirmed) throw new Error('Threads 尚未顯示這則引用回覆');
+    } finally {
+      if (ankiState.open) textbox.blur();
     }
-    const confirmed = hasNative
-      ? await waitForElement(() => getNativeHistoryList(grid)?.items.some((item) => {
-          const msg = item.as_micg_interface;
-          if (!msg?.message_id || previousIds.has(msg.message_id)) return false;
-          const native = data.source.get(data.source.get(item.__id)?.as_micg_interface?.__ref);
-          const user = data.source.get(native?.sender?.__ref);
-          if (user?.igid !== data.viewerIgId) return false;
-          const target = data.source.get(native?.replied_to_message?.__ref)?.message_id;
-          const content = data.source.get(native?.content?.__ref)?.text_body;
-          return target === messageId && content?.trim() === replyText;
-        }), 4000, 80)
-      : await waitForElement(() => {
-          const msgs = Array.from(grid?.querySelectorAll('div[data-message-id^="mid."]') || []);
-          const matchedNew = msgs.some((el) => {
-            const mid = el.getAttribute('data-message-id');
-            return mid && !previousIds.has(mid) && (el.textContent || '').includes(replyText);
-          });
-          return matchedNew || !(textbox.textContent || '').trim();
-        }, 4000, 80);
-    if (!confirmed) throw new Error('Threads 尚未顯示這則引用回覆');
   }
 
   // 背景串行送出佇列：Anki 按表情或回覆時 0ms 立刻翻卡，並在操作空檔自動背景依序送出
   const ankiSendQueue = [];
   const pendingAnkiReactions = new Set();
+  const pendingAnkiReplies = new Set();
   let isDrainingAnkiQueue = false;
+  let pauseAnkiQueueForJump = false;
   let lastAnkiInteractionAt = 0;
 
   function markAnkiInteraction() {
@@ -3918,6 +3944,7 @@
     // 關閉 Anki 或已刷到最後一張時不延遲，立刻全速送完
     while (
       ankiState.open &&
+      !pauseAnkiQueueForJump &&
       ankiState.index < ankiState.deck.length &&
       Date.now() - lastAnkiInteractionAt < minIdleMs
     ) {
@@ -3926,16 +3953,22 @@
   }
 
   async function drainAnkiSendQueue() {
-    if (isDrainingAnkiQueue || isLocatingAnkiMessage) return;
+    if (isDrainingAnkiQueue || isLocatingAnkiMessage || pauseAnkiQueueForJump) return;
     isDrainingAnkiQueue = true;
     let failCount = 0;
     let duplicateCount = 0;
     let lastFailReason = '';
     try {
-      while (ankiSendQueue.length) {
-        if (ankiState.open && ankiState.index < ankiState.deck.length && Date.now() - lastAnkiInteractionAt < 450) {
+      while (ankiSendQueue.length && !pauseAnkiQueueForJump) {
+        const nextJob = ankiSendQueue[0];
+        const nextMsgInDom =
+          nextJob?.type === 'emoji' &&
+          nextJob.card?.threadId === state.currentThreadId &&
+          getMessageGrid()?.querySelector(`div[data-message-id="${CSS.escape(nextJob.card.messageId)}"]`);
+        if (!nextMsgInDom && ankiState.open && ankiState.index < ankiState.deck.length && Date.now() - lastAnkiInteractionAt < 450) {
           setAnkiStatus(`🕒 待送 ${ankiSendQueue.length} 筆（停頓時自動背景送出）…`);
           await waitForAnkiIdle(450);
+          if (pauseAnkiQueueForJump) break;
         }
         const job = ankiSendQueue.shift();
         setAnkiStatus(`⚡ 背景送出 ${job.label}${ankiSendQueue.length ? ` (待送 ${ankiSendQueue.length})` : ''}...`);
@@ -3955,7 +3988,7 @@
                   ? hasDomReaction(msgEl, job.emoji)
                   : hasOwnNativeReaction(msgEl, job.card.messageId, job.emoji)),
                 2500,
-                60
+                20
               );
               if (!confirmed) throw new Error('Threads 尚未顯示這個表情');
             }
@@ -3982,8 +4015,10 @@
           console.error('[ThreadsFastChat] queue job failed:', err);
         } finally {
           if (job.type === 'emoji') pendingAnkiReactions.delete(job.reactionKey);
+          else if (job.type === 'reply' && job.replyKey) pendingAnkiReplies.delete(job.replyKey);
         }
       }
+      if (pauseAnkiQueueForJump) return;
       if (ankiState.open) await rebuildAnkiDeck(false, false);
       if (failCount > 0) {
         setAnkiStatus(`⚠️ 有 ${failCount} 筆未確認 (${lastFailReason})`);
@@ -4026,13 +4061,19 @@
 
     const card = ankiState.deck[ankiState.index];
     if (!card) return;
+    const replyKey = `${card.messageId}::${text}`;
+    if (pendingAnkiReplies.has(replyKey)) {
+      setAnkiStatus('相同回覆已在送出佇列中');
+      return;
+    }
+    pendingAnkiReplies.add(replyKey);
 
     input.value = '';
     input.blur();
     markAnkiInteraction();
     card.doneInSession = true;
 
-    ankiSendQueue.push({ type: 'reply', card, text, label: '回覆' });
+    ankiSendQueue.push({ type: 'reply', card, text, label: '回覆', replyKey });
     stepAnki(1);
     setTimeout(() => drainAnkiSendQueue(), 40);
   }
