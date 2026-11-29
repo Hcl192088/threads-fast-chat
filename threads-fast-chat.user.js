@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         threads-fast-chat
 // @namespace    https://local.threads-fast-chat/
-// @version      0.5.33
+// @version      0.5.34
 // @description  Threads 網頁版聊天室加速（支援電腦與 iPhone Safari）：常駐一鍵表情列、🃏 Anki 字卡刷貼文模式（快捷鍵 1~6 選表情 + R 打字回覆 + 0ms 瞬切背景送出）、滑鼠懸停預覽、自動背景預載 0 閃動。
 // @author       Local
 // @match        https://www.threads.com/*
@@ -20,7 +20,7 @@
   'use strict';
 
   // ==================== 設定區 ====================
-  const SCRIPT_VERSION = '0.5.33';
+  const SCRIPT_VERSION = '0.5.34';
   const DEFAULT_EMOJIS = ['❤️', '🤣', '🔥', '👀', '🫠', '👍'];
   const STORAGE_KEYS = {
     fastMode: 'tcf_fast_mode',
@@ -941,6 +941,13 @@
     return dbPromise;
   }
 
+  function isAnkiCardHandled(row) {
+    if (!row) return false;
+    if (row.repliedByMe) return true;
+    if (typeof row.ownReaction === 'string') return Boolean(row.ownReaction);
+    return Boolean(row.hasReaction || row.reactions?.length);
+  }
+
   async function saveMessagesBatch(records) {
     if (!records.length) return;
     try {
@@ -953,7 +960,11 @@
           request.onsuccess = () => {
             const previous = request.result;
             const updated = { ...previous, ...rec };
-            if (updated.ownReaction || updated.repliedByMe) {
+            // 若本次為 DOM 掃描（無 ownReaction）且畫面上已無表情，清掉舊快取殘留的 ownReaction 以同步取消表情的狀態
+            if (rec.ownReaction === undefined && rec.hasReaction === false && previous?.ownReaction) {
+              delete updated.ownReaction;
+            }
+            if (isAnkiCardHandled(updated)) {
               updated.processedAt = previous?.processedAt || rec.processedAt || Date.now();
             } else {
               delete updated.processedAt;
@@ -1054,6 +1065,33 @@
       });
     } catch (err) {
       console.warn('[ThreadsFastChat] IndexedDB clear failed:', err);
+    }
+  }
+
+  async function reconcileScannedThreadCache(threadId, scannedKeys, cutoff) {
+    if (!threadId || !scannedKeys?.size || !cutoff) return 0;
+    try {
+      const rows = await getThreadMessages(threadId);
+      const staleKeys = [];
+      for (const row of rows) {
+        const t = messageTime(row);
+        if (t >= cutoff && !scannedKeys.has(row.key)) {
+          staleKeys.push(row.key);
+        }
+      }
+      if (!staleKeys.length) return 0;
+      const db = await openDB();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        const store = tx.objectStore(STORE_NAME);
+        for (const key of staleKeys) store.delete(key);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+      return staleKeys.length;
+    } catch (err) {
+      console.warn('[ThreadsFastChat] reconcile cache failed:', err);
+      return 0;
     }
   }
 
@@ -1905,6 +1943,35 @@
       ? (domSentAt && bottomOffset != null ? Math.max(1, baseSentAt - Math.min(bottomOffset, 59_000)) : baseSentAt)
       : undefined;
 
+    let replyMeta;
+    if (isReplyMessage && senderInfo.sentByViewer && !repliedToMessageId) {
+      const replyCodes = Array.from(
+        new Set(
+          Array.from(msgEl.querySelectorAll('a[href*="/post/"]'))
+            .map((a) => extractPostCode(a.href))
+            .filter(Boolean)
+        )
+      );
+      const replyImgs = Array.from(
+        new Set(
+          Array.from(msgEl.querySelectorAll('img'))
+            .map((img) => img.src)
+            .filter((src) => src && !isAvatarUrl(src))
+        )
+      ).slice(0, 4);
+      const replyAuthors = Array.from(
+        new Set(
+          Array.from(msgEl.querySelectorAll('a[href*="/@"]'))
+            .map((a) => a.getAttribute('href')?.match(/\/@([^/?#]+)/)?.[1])
+            .filter(Boolean)
+            .map((h) => '@' + h.toLowerCase())
+        )
+      );
+      if (replyCodes.length || replyImgs.length || replyAuthors.length) {
+        replyMeta = { codes: replyCodes, imgs: replyImgs, authors: replyAuthors };
+      }
+    }
+
     return {
       key: `${threadId}::${messageId}`,
       threadId,
@@ -1921,6 +1988,7 @@
       repliedToMessageId,
       isReplyMessage,
       ...(isReplyMessage && senderInfo.sentByViewer && !repliedToMessageId ? { replyRawText: rawMsgText.slice(0, 300) } : {}),
+      ...(replyMeta ? { replyMeta } : {}),
       bottomOffset,
       timestamp,
       sentAt,
@@ -3048,6 +3116,7 @@
   const ankiState = {
     open: false,
     onlyUnhandled: true,
+    windowDays: 7,
     deck: [],
     index: 0,
     isBusy: false,
@@ -3069,6 +3138,7 @@
             <span class="tcf-anki-badge" style="opacity:0.7;font-weight:500;">v${SCRIPT_VERSION}</span>
           </div>
           <div class="tcf-anki-top-actions">
+            <button id="tcf-anki-resync" class="tcf-anki-btn" type="button" title="清除本機快取並以 Threads 目前聊天室狀態重新掃描近 7 天">🔄 重掃同步</button>
             <button id="tcf-anki-scan-7d" class="tcf-anki-btn" type="button" title="自動持續往前掃描直到抓滿近 7 天內所有未處理貼文（可隨時停止）">📅 撈近 7 天</button>
             <button id="tcf-anki-scan" class="tcf-anki-btn" type="button" title="在背景往前多撈 5 頁未處理貼文加入牌組">⚡ 往前撈 5 頁</button>
             <button id="tcf-anki-filter" class="tcf-anki-btn tcf-active" type="button" title="切換只看未按表情/未回覆的貼文，或顯示全部貼文">僅未處理</button>
@@ -3170,6 +3240,7 @@
       markAnkiInteraction();
       stepAnki(1);
     });
+    document.getElementById('tcf-anki-resync').addEventListener('click', () => resyncAnkiThread());
     document.getElementById('tcf-anki-scan-7d').addEventListener('click', () => scanRecentDaysForAnki(7));
     document.getElementById('tcf-anki-scan').addEventListener('click', () => scanOlderForAnki(5));
 
@@ -3282,18 +3353,36 @@
       if (row.sentByViewer && row.repliedToMessageId) {
         const time = messageTime(row);
         repliedIds.set(row.repliedToMessageId, Math.min(time, repliedIds.get(row.repliedToMessageId) || time));
-      } else if (row.sentByViewer && row.isReplyMessage && row.replyRawText) {
-        domReplyTexts.push({ raw: row.replyRawText, time: messageTime(row) });
+      } else if (row.sentByViewer && row.isReplyMessage && (row.replyRawText || row.replyMeta)) {
+        domReplyTexts.push({ raw: row.replyRawText || '', meta: row.replyMeta || null, time: messageTime(row) });
       }
     }
     const matchDomReplyTime = (row) => {
       if (!domReplyTexts.length) return 0;
+      const cardTime = messageTime(row);
+      const cardCodes = (row.posts || []).map((p) => extractPostCode(p.url)).filter(Boolean);
+      const cardImgs = (row.posts || []).map((p) => p.imgUrl).filter(Boolean);
+      const cardAuthor = (row.posts?.[0]?.author || '').toLowerCase();
       const needles = [row.posts?.[0]?.excerpt, row.text]
         .map((s) => (s || '').trim().slice(0, 40))
-        .filter((s) => s.length >= 10);
-      if (!needles.length) return 0;
+        .filter((s) => s.length >= 4);
       for (const rep of domReplyTexts) {
-        if (needles.some((needle) => rep.raw.includes(needle))) return rep.time || Date.now();
+        // 回覆時間若明顯早於原貼文（容許 5 分鐘誤差以涵蓋 DOM 估算時間），不應誤配
+        if (rep.time && cardTime && rep.time + 300_000 < cardTime) continue;
+        if (rep.meta?.codes?.length && cardCodes.some((c) => rep.meta.codes.includes(c))) {
+          return rep.time || Date.now();
+        }
+        if (rep.meta?.imgs?.length && cardImgs.some((img) => rep.meta.imgs.includes(img))) {
+          return rep.time || Date.now();
+        }
+        if (needles.some((needle) => needle.length >= 10 && rep.raw.includes(needle))) {
+          return rep.time || Date.now();
+        }
+        if (cardAuthor && (rep.meta?.authors?.includes(cardAuthor) || rep.raw.toLowerCase().includes(cardAuthor))) {
+          if (!needles.length || needles.some((needle) => rep.raw.includes(needle))) {
+            return rep.time || Date.now();
+          }
+        }
       }
       return 0;
     };
@@ -3330,13 +3419,16 @@
       }
     }
 
+    const windowCutoff = ankiState.onlyUnhandled && ankiState.windowDays > 0
+      ? Date.now() - ankiState.windowDays * DAY_MS
+      : 0;
     const filtered = Array.from(sourceCards.values())
       .filter((r) => {
         if (!ankiState.onlyUnhandled) return true;
         if (handledThisRound.has(r.messageId)) return true;
         if (ankiState.handledIds.has(r.messageId)) return false;
-        const reacted = Boolean(r.ownReaction || r.hasReaction || r.reactions?.length);
-        return !reacted && !r.repliedByMe;
+        if (windowCutoff && messageTime(r) && messageTime(r) < windowCutoff) return false;
+        return !isAnkiCardHandled(r);
       })
       .sort((a, b) => messageTime(b) - messageTime(a));
 
@@ -4161,7 +4253,7 @@
       ? `掃到 ${posts} 則轉發，${senderKnown} 則確認發送者（原生 ${nativeSender} / 畫面 ${domSender}）`
       : '目前尚未掃到轉發貼文';
     const status = !active() ? '已停止撈取' : failure || (complete ? '撈取完成' : '尚未確認涵蓋近七天');
-    return `${status}。${summary}`;
+    return { statusText: `${status}。${summary}`, complete: complete && !failure && active() };
   }
 
   async function scanAnkiHistory({ days, pages = 40 }) {
@@ -4196,7 +4288,9 @@
     const scrollHistoryOnIPhone = /iPhone|iPod/.test(navigator.userAgent);
     try {
       if (scrollHistoryOnIPhone) {
-        iPhoneStatus = await scanIPhoneAnkiHistory(grid, { cutoff, pages, active, seen });
+        const res = await scanIPhoneAnkiHistory(grid, { cutoff, pages, active, seen });
+        iPhoneStatus = res?.statusText || '';
+        complete = Boolean(res?.complete);
       }
       while (!scrollHistoryOnIPhone && active()) {
         while ((state.isPreloading || isDrainingAnkiQueue) && active()) await sleep(50);
@@ -4268,6 +4362,9 @@
       if (!isLocatingAnkiMessage) stop7dScan = false;
       if (button && !isLocatingAnkiMessage) button.textContent = '📅 撈近 7 天';
       await flushPendingMessageRecords();
+      if (complete && days && cutoff && !cancelled && !failure && state.currentThreadId === threadId) {
+        await reconcileScannedThreadCache(threadId, seen, cutoff);
+      }
       const nextPages = queuedAnkiPages;
       queuedAnkiPages = 0;
       if (ankiState.open && state.currentThreadId === threadId && !isLocatingAnkiMessage) {
@@ -4284,7 +4381,39 @@
   }
 
   function scanRecentDaysForAnki(days = 7) {
+    ankiState.windowDays = days;
     return scanAnkiHistory({ days });
+  }
+
+  async function resyncAnkiThread() {
+    const threadId = state.currentThreadId;
+    if (!threadId || !ankiState.open) return;
+    if (isLocatingAnkiMessage || isDrainingAnkiQueue || ankiSendQueue.length) {
+      setAnkiStatus('請先等目前的定位或背景送出完成再重掃同步');
+      return;
+    }
+    if (ankiState.isScanning) {
+      stop7dScan = true;
+      setAnkiStatus('停止目前掃描，準備重掃同步…');
+      while (ankiState.isScanning && ankiState.open) await sleep(50);
+      stop7dScan = false;
+      if (!ankiState.open || state.currentThreadId !== threadId) return;
+    }
+    setAnkiStatus('🔄 清除本機舊快取並重新同步近 7 天…');
+    // 清掉此聊天室尚未寫入的緩衝與 session 紀錄，強迫全部依 Threads 現況重讀
+    for (let i = pendingRecords.length - 1; i >= 0; i--) {
+      if (pendingRecords[i]?.threadId === threadId) pendingRecords.splice(i, 1);
+    }
+    const prefix = `${threadId}::`;
+    for (const key of Array.from(seenInSession)) {
+      if (key.startsWith(prefix)) seenInSession.delete(key);
+    }
+    ankiState.handledIds.clear();
+    ankiState.windowDays = 7;
+    await clearThreadCache(threadId);
+    await rebuildAnkiDeck(true, false);
+    if (!ankiState.open || state.currentThreadId !== threadId) return;
+    await scanRecentDaysForAnki(7);
   }
 
   function scanOlderForAnki(pages = 5) {
@@ -4292,6 +4421,7 @@
       setAnkiStatus('定位中，請等目前定位完成');
       return;
     }
+    ankiState.windowDays = 0;
     if (ankiState.isScanning) {
       queuedAnkiPages = pages;
       stop7dScan = true;
@@ -4305,6 +4435,8 @@
     hideHoverPreview();
     ensureAnkiModalUI();
     ankiState.open = true;
+    ankiState.windowDays = 7;
+    ankiState.handledIds.clear();
     document.documentElement.classList.add('tcf-anki-open');
     const modal = document.getElementById('tcf-anki-modal');
     if (modal) {
