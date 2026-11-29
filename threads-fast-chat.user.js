@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         threads-fast-chat
 // @namespace    https://local.threads-fast-chat/
-// @version      0.5.34
+// @version      0.5.35
 // @description  Threads 網頁版聊天室加速（支援電腦與 iPhone Safari）：常駐一鍵表情列、🃏 Anki 字卡刷貼文模式（快捷鍵 1~6 選表情 + R 打字回覆 + 0ms 瞬切背景送出）、滑鼠懸停預覽、自動背景預載 0 閃動。
 // @author       Local
 // @match        https://www.threads.com/*
@@ -20,7 +20,7 @@
   'use strict';
 
   // ==================== 設定區 ====================
-  const SCRIPT_VERSION = '0.5.34';
+  const SCRIPT_VERSION = '0.5.35';
   const DEFAULT_EMOJIS = ['❤️', '🤣', '🔥', '👀', '🫠', '👍'];
   const STORAGE_KEYS = {
     fastMode: 'tcf_fast_mode',
@@ -1912,7 +1912,9 @@
     const text = textParts.join('\n').slice(0, 500);
 
     // 時間
-    const timeEl = msgEl.querySelector('time');
+    // 排除轉發貼文卡片內的 <time>（那是貼文發文時間，不是訊息送出時間）
+    const timeEl = Array.from(msgEl.querySelectorAll('time'))
+      .find((t) => !t.closest('a[href*="/post/"]'));
     const timestamp = timeEl?.getAttribute('datetime') || timeEl?.getAttribute('title') || '';
 
     // 原生表情反應狀態與距底部偏移（供 Anki 刷卡過濾與定位使用）
@@ -4196,7 +4198,10 @@
   let queuedAnkiPages = 0;
 
   async function scanIPhoneAnkiHistory(grid, { cutoff, pages, active, seen }) {
-    let oldest = Infinity;
+    // 需累積多則早於 cutoff 的訊息才算到底，避免單一則時間估錯就提早停止
+    const OLD_RECORDS_TO_STOP = 5;
+    let oldCount = 0;
+    const reachedCutoff = () => Boolean(cutoff) && oldCount >= OLD_RECORDS_TO_STOP;
     let posts = 0;
     let senderKnown = 0;
     let nativeSender = 0;
@@ -4205,7 +4210,7 @@
     const step = Math.max(1, Math.floor(grid.clientHeight * 0.85));
     const scan = () => scanVisibleMessages(seen, cutoff, (record) => {
       const time = record.sentAt || Date.parse(record.timestamp);
-      if (time) oldest = Math.min(oldest, time);
+      if (cutoff && time && time < cutoff) oldCount++;
       if (!record.hasPost || (cutoff && time && time < cutoff)) return;
       posts++;
       if (typeof record.sentByViewer === 'boolean') {
@@ -4225,14 +4230,14 @@
         await sleep(90);
         if (!active()) break;
         scan();
-        if (++batch % 4 === 0 || pos === 0 || oldest <= cutoff) {
+        if (++batch % 4 === 0 || pos === 0 || reachedCutoff()) {
           await flushPendingMessageRecords();
           if (active()) await rebuildAnkiDeck(false, false);
         }
-        if (pos === 0 || oldest <= cutoff) break;
+        if (pos === 0 || reachedCutoff()) break;
       }
       if (!active()) break;
-      if (oldest <= cutoff || (!cutoff && page >= pages)) {
+      if (reachedCutoff() || (!cutoff && page >= pages)) {
         complete = true;
         break;
       }
@@ -4244,6 +4249,11 @@
       const grew = await waitForElement(() => !active() || grid.scrollHeight > height + 40, 3500, 70);
       if (!active()) break;
       if (!grew) {
+        // 已碰到早於 cutoff 的訊息但不足門檻、且已無更舊紀錄：視為已涵蓋
+        if (cutoff && oldCount > 0) {
+          complete = true;
+          break;
+        }
         failure = 'Threads 未再載入更舊的訊息';
         break;
       }
