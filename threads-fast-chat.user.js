@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         threads-fast-chat
 // @namespace    https://local.threads-fast-chat/
-// @version      0.5.36
+// @version      0.5.37
 // @description  Threads 網頁版聊天室加速（支援電腦與 iPhone Safari）：常駐一鍵表情列、🃏 Anki 字卡刷貼文模式（快捷鍵 1~6 選表情 + R 打字回覆 + 0ms 瞬切背景送出）、滑鼠懸停預覽、自動背景預載 0 閃動。
 // @author       Local
 // @match        https://www.threads.com/*
@@ -20,7 +20,7 @@
   'use strict';
 
   // ==================== 設定區 ====================
-  const SCRIPT_VERSION = '0.5.36';
+  const SCRIPT_VERSION = '0.5.37';
   const DEFAULT_EMOJIS = ['❤️', '🤣', '🔥', '👀', '🫠', '👍'];
   const STORAGE_KEYS = {
     fastMode: 'tcf_fast_mode',
@@ -4045,6 +4045,7 @@
 
   // 背景串行送出佇列：Anki 按表情或回覆時 0ms 立刻翻卡，並在操作空檔自動背景依序送出
   const ankiSendQueue = [];
+  const ANKI_EMOJI_MAX_ATTEMPTS = 3;
   const pendingAnkiReactions = new Set();
   const pendingAnkiReplies = new Set();
   let isDrainingAnkiQueue = false;
@@ -4085,7 +4086,13 @@
           await waitForAnkiIdle(450);
           if (pauseAnkiQueueForJump) break;
         }
+        // 重試中的表情排在佇列尾端，等到重試時間再送
+        if (nextJob?.retryAt > Date.now()) {
+          await sleep(nextJob.retryAt - Date.now());
+          if (pauseAnkiQueueForJump) break;
+        }
         const job = ankiSendQueue.shift();
+        let requeued = false;
         setAnkiStatus(`⚡ 背景送出 ${job.label}${ankiSendQueue.length ? ` (待送 ${ankiSendQueue.length})` : ''}...`);
         try {
           const msgEl = await findAnkiMessageInHistory(job.card, () => state.currentThreadId === job.card.threadId);
@@ -4124,12 +4131,24 @@
           await saveMessagesBatch([{ key, threadId, messageId, processedAt, ...processed }]);
           ankiState.handledIds.add(job.card.messageId);
         } catch (err) {
-          failCount++;
           lastFailReason = err?.message || String(err);
-          job.card.doneInSession = false;
           console.error('[ThreadsFastChat] queue job failed:', err);
+          // 表情失敗自動重試：重試前會先檢查表情是否其實已經送上，不會重複點而把表情取消。
+          // 回覆不重試，避免「其實已送出但未確認」時重複送出同一則回覆。
+          job.attempts = (job.attempts || 0) + 1;
+          if (job.type === 'emoji' && job.attempts < ANKI_EMOJI_MAX_ATTEMPTS && job.card.threadId === state.currentThreadId) {
+            requeued = true;
+            job.retryAt = Date.now() + 800 * job.attempts;
+            job.label = `${job.emoji}（重試 ${job.attempts}）`;
+            ankiSendQueue.push(job);
+          } else {
+            failCount++;
+            job.card.doneInSession = false;
+          }
         } finally {
-          if (job.type === 'emoji') pendingAnkiReactions.delete(job.reactionKey);
+          if (requeued) {
+            // 保留 pending 狀態，避免重試期間又被重複加入佇列
+          } else if (job.type === 'emoji') pendingAnkiReactions.delete(job.reactionKey);
           else if (job.type === 'reply' && job.replyKey) pendingAnkiReplies.delete(job.replyKey);
         }
       }
