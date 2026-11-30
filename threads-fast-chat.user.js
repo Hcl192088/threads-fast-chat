@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         threads-fast-chat
 // @namespace    https://local.threads-fast-chat/
-// @version      0.5.37
+// @version      0.5.38
 // @description  Threads 網頁版聊天室加速（支援電腦與 iPhone Safari）：常駐一鍵表情列、🃏 Anki 字卡刷貼文模式（快捷鍵 1~6 選表情 + R 打字回覆 + 0ms 瞬切背景送出）、滑鼠懸停預覽、自動背景預載 0 閃動。
 // @author       Local
 // @match        https://www.threads.com/*
@@ -20,7 +20,7 @@
   'use strict';
 
   // ==================== 設定區 ====================
-  const SCRIPT_VERSION = '0.5.37';
+  const SCRIPT_VERSION = '0.5.38';
   const DEFAULT_EMOJIS = ['❤️', '🤣', '🔥', '👀', '🫠', '👍'];
   const STORAGE_KEYS = {
     fastMode: 'tcf_fast_mode',
@@ -1512,6 +1512,34 @@
       }
     }
     return reactions;
+  }
+
+  // 診斷腳本執行環境：Safari 的 Userscripts 若把腳本放在延伸功能的隔離環境，
+  // 看不到網頁掛在 DOM 上的 React 資料（__reactFiber$），原生資料就全部讀不到。
+  function getRuntimeDiagnostics() {
+    const pageGlobals = typeof window.require === 'function' || typeof window.__d === 'function';
+    const probe = getMessageGrid() || document.querySelector('div[data-message-id^="mid."]') ||
+      document.getElementById('barcelona-page-layout') || document.body?.firstElementChild;
+    let reactVisible = false;
+    for (let el = probe, i = 0; el && i < 6 && !reactVisible; el = el.parentElement, i++) {
+      reactVisible = Object.keys(el).some((k) => k.startsWith('__reactFiber$') || k.startsWith('__reactContainer$'));
+    }
+    let injectInto = '';
+    try {
+      injectInto = (typeof GM_info !== 'undefined' && (GM_info.injectInto || GM_info.script?.['inject-into'])) || '';
+    } catch {}
+    return { world: pageGlobals || reactVisible ? 'page' : 'content', reactVisible, pageGlobals, injectInto };
+  }
+
+  function updateAnkiDiagnosticsBadge() {
+    const el = document.getElementById('tcf-anki-version');
+    if (!el) return;
+    const d = getRuntimeDiagnostics();
+    const worldText = d.world === 'page' ? '網頁環境' : '隔離環境';
+    el.textContent = `v${SCRIPT_VERSION} · ${worldText} · React ${d.reactVisible ? '✅' : '❌'}`;
+    el.title = `執行環境：${worldText}｜React 資料：${d.reactVisible ? '讀得到' : '讀不到'}｜Meta 全域：${d.pageGlobals ? '有' : '無'}` +
+      (d.injectInto ? `｜inject-into：${d.injectInto}` : '');
+    console.info('[ThreadsFastChat] runtime diagnostics', d);
   }
 
   function getReactFiber(element) {
@@ -3137,7 +3165,7 @@
           <div class="tcf-anki-title">
             <span>🃏 Anki 刷貼文模式</span>
             <span id="tcf-anki-counter" class="tcf-anki-badge">0 / 0</span>
-            <span class="tcf-anki-badge" style="opacity:0.7;font-weight:500;">v${SCRIPT_VERSION}</span>
+            <span id="tcf-anki-version" class="tcf-anki-badge" style="opacity:0.7;font-weight:500;">v${SCRIPT_VERSION}</span>
           </div>
           <div class="tcf-anki-top-actions">
             <button id="tcf-anki-resync" class="tcf-anki-btn" type="button" title="清除本機快取並以 Threads 目前聊天室狀態重新掃描近 7 天">🔄 重掃同步</button>
@@ -4497,6 +4525,7 @@
     const pruningKey = `tcf_anki_pruned::${threadId}`;
     const today = new Date().toLocaleDateString('sv-SE');
     const expireByAge = localStorage.getItem(pruningKey) !== today;
+    updateAnkiDiagnosticsBadge();
     setAnkiStatus('整理牌組中…');
     await rebuildAnkiDeck(true, true, expireByAge);
     if (expireByAge) localStorage.setItem(pruningKey, today);
