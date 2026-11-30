@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         threads-fast-chat
 // @namespace    https://local.threads-fast-chat/
-// @version      0.5.35
+// @version      0.5.36
 // @description  Threads 網頁版聊天室加速（支援電腦與 iPhone Safari）：常駐一鍵表情列、🃏 Anki 字卡刷貼文模式（快捷鍵 1~6 選表情 + R 打字回覆 + 0ms 瞬切背景送出）、滑鼠懸停預覽、自動背景預載 0 閃動。
 // @author       Local
 // @match        https://www.threads.com/*
@@ -20,7 +20,7 @@
   'use strict';
 
   // ==================== 設定區 ====================
-  const SCRIPT_VERSION = '0.5.35';
+  const SCRIPT_VERSION = '0.5.36';
   const DEFAULT_EMOJIS = ['❤️', '🤣', '🔥', '👀', '🫠', '👍'];
   const STORAGE_KEYS = {
     fastMode: 'tcf_fast_mode',
@@ -3283,8 +3283,29 @@
 
     if (!ankiState.keyListenerBound) {
       ankiState.keyListenerBound = true;
-      document.addEventListener('keydown', (e) => {
-        if (!ankiState.open) return;
+      // 掛在 window 捕獲階段：背景送出時焦點可能落在 Threads 的表情選單 / 輸入框，
+      // 這些元素的 keydown 會被 Meta 攔截停止冒泡，掛在 document 冒泡階段就收不到。
+      const codeToKey = (code) => {
+        let m = /^(?:Digit|Numpad)(\d)$/.exec(code || '');
+        if (m) return m[1];
+        m = /^Key([A-Z])$/.exec(code || '');
+        if (m) return m[1].toLowerCase();
+        return code === 'Space' ? ' ' : '';
+      };
+      window.addEventListener('keydown', (ev) => {
+        if (!ankiState.open || !ev.isTrusted) return;
+        if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+        // 中文輸入法（注音）開著時 key 會是 Process，改用實體按鍵位置判斷
+        const imeKey = ev.isComposing || ev.key === 'Process' || ev.key === 'Unidentified';
+        const key = imeKey ? codeToKey(ev.code) : ev.key;
+        const e = {
+          key,
+          shiftKey: ev.shiftKey,
+          preventDefault: () => {
+            ev.preventDefault();
+            ev.stopPropagation();
+          },
+        };
         const active = document.activeElement;
         const isTyping = active && active.closest('#tcf-anki-modal') &&
           (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.isContentEditable);
@@ -3325,7 +3346,7 @@
             window.open(url, '_blank', 'noopener,noreferrer');
           }
         }
-      });
+      }, true);
     }
   }
 
