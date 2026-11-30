@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         threads-fast-chat
 // @namespace    https://local.threads-fast-chat/
-// @version      0.5.40
+// @version      0.5.41
 // @description  Threads 網頁版聊天室加速（支援電腦與 iPhone Safari）：常駐一鍵表情列、🃏 Anki 字卡刷貼文模式（快捷鍵 1~6 選表情 + R 打字回覆 + 0ms 瞬切背景送出）、滑鼠懸停預覽、自動背景預載 0 閃動。
 // @author       Local
 // @match        https://www.threads.com/*
@@ -21,7 +21,7 @@
   'use strict';
 
   // ==================== 設定區 ====================
-  const SCRIPT_VERSION = '0.5.40';
+  const SCRIPT_VERSION = '0.5.41';
   const DEFAULT_EMOJIS = ['❤️', '🤣', '🔥', '👀', '🫠', '👍'];
   const STORAGE_KEYS = {
     fastMode: 'tcf_fast_mode',
@@ -3144,6 +3144,20 @@
   }
 
   // ==================== 🃏 Anki 字卡刷貼文模式 ====================
+  // 刷卡時不讓焦點停在 Threads 的輸入框：中文輸入法會把快捷鍵組成注音字，殘留在聊天輸入框後被回覆一起送出
+  let allowOutsideEditableFocus = false;
+  function isOutsideEditable(el) {
+    return Boolean(el && el !== document.body && !el.closest?.('#tcf-anki-modal') &&
+      (el.isContentEditable || el.tagName === 'INPUT' || el.tagName === 'TEXTAREA'));
+  }
+  function pullFocusIntoAnki() {
+    if (!ankiState.open || allowOutsideEditableFocus) return;
+    const active = document.activeElement;
+    if (active?.closest?.('#tcf-anki-modal')) return;
+    if (isOutsideEditable(active)) active.blur();
+    document.getElementById('tcf-anki-modal')?.focus({ preventScroll: true });
+  }
+
   const ankiState = {
     open: false,
     onlyUnhandled: true,
@@ -3160,6 +3174,9 @@
     if (document.getElementById('tcf-anki-modal')) return;
     const modal = document.createElement('div');
     modal.id = 'tcf-anki-modal';
+    // 讓刷卡視窗本身可以接住焦點，避免焦點留在 Threads 聊天輸入框時注音輸入法把 1~6 打成ㄅㄉˇˋ
+    modal.tabIndex = -1;
+    modal.style.outline = 'none';
     modal.innerHTML = `
       <div class="tcf-anki-shell">
         <div class="tcf-anki-top">
@@ -3321,8 +3338,12 @@
         if (m) return m[1].toLowerCase();
         return code === 'Space' ? ' ' : '';
       };
+      document.addEventListener('focusin', (ev) => {
+        if (ankiState.open && !allowOutsideEditableFocus && isOutsideEditable(ev.target)) pullFocusIntoAnki();
+      }, true);
       window.addEventListener('keydown', (ev) => {
         if (!ankiState.open || !ev.isTrusted) return;
+        if (isOutsideEditable(document.activeElement)) pullFocusIntoAnki();
         if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
         // 中文輸入法（注音）開著時 key 會是 Process，改用實體按鍵位置判斷
         const imeKey = ev.isComposing || ev.key === 'Process' || ev.key === 'Unidentified';
@@ -3918,6 +3939,36 @@
   }
 
   async function triggerNativeReply(msgEl, replyText) {
+    allowOutsideEditableFocus = true;
+    try {
+      return await triggerNativeReplyInner(msgEl, replyText);
+    } finally {
+      allowOutsideEditableFocus = false;
+      pullFocusIntoAnki();
+    }
+  }
+
+  function selectAllIn(el) {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
+
+  async function clearComposer(textbox) {
+    if (!(textbox.textContent || '').trim()) return true;
+    selectAllIn(textbox);
+    try { document.execCommand('delete'); } catch {}
+    if (await waitForElement(() => !(textbox.textContent || '').trim(), 200, 20)) return true;
+    selectAllIn(textbox);
+    textbox.dispatchEvent(new InputEvent('beforeinput', {
+      inputType: 'deleteContentBackward', bubbles: true, cancelable: true,
+    }));
+    return Boolean(await waitForElement(() => !(textbox.textContent || '').trim(), 200, 20));
+  }
+
+  async function triggerNativeReplyInner(msgEl, replyText) {
     const messageId = msgEl.getAttribute('data-message-id');
     const grid = getMessageGrid();
     const data = getNativeMessageData(msgEl, messageId);
@@ -3983,6 +4034,10 @@
     textbox.focus();
     try {
       await sleep(40);
+      // 先清掉輸入框殘留文字（例如注音輸入法誤打的ㄅㄉˋ），避免跟回覆一起送出
+      if (!(await clearComposer(textbox))) {
+        throw new Error('聊天室輸入框有殘留文字且無法清除，未送出');
+      }
 
       // 使用 execCommand('insertText') + Lexical beforeinput / paste 備援（相容 iOS Safari）
       // Lexical 會 preventDefault 並自行排程更新 DOM，導致 execCommand 回傳 false，因此必須等 DOM 更新並以實際內容判斷是否已插入
@@ -4013,6 +4068,11 @@
         throw new Error('無法將文字填入聊天室輸入框');
       }
       await sleep(120);
+      const normalize = (str) => (str || '').replace(/\s+/g, ' ').trim();
+      if (normalize(textbox.textContent) !== normalize(replyText)) {
+        await clearComposer(textbox);
+        throw new Error('輸入框內容與回覆不符（可能混入其他文字），未送出');
+      }
 
       // 3. 送出（行動版優先點擊輸入框旁的傳送鈕，找不到再派發 Enter 鍵）
       const previousIds = hasNative
@@ -4521,6 +4581,7 @@
     if (modal) {
       document.body.appendChild(modal);
       modal.classList.add('tcf-open');
+      pullFocusIntoAnki();
     }
     const threadId = state.currentThreadId;
     const pruningKey = `tcf_anki_pruned::${threadId}`;
