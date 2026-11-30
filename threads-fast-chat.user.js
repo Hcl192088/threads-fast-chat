@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         threads-fast-chat
 // @namespace    https://local.threads-fast-chat/
-// @version      0.5.39
+// @version      0.5.40
 // @description  Threads 網頁版聊天室加速（支援電腦與 iPhone Safari）：常駐一鍵表情列、🃏 Anki 字卡刷貼文模式（快捷鍵 1~6 選表情 + R 打字回覆 + 0ms 瞬切背景送出）、滑鼠懸停預覽、自動背景預載 0 閃動。
 // @author       Local
 // @match        https://www.threads.com/*
@@ -12,15 +12,16 @@
 // @match        https://*.threads.net/*
 // @updateURL    https://raw.githubusercontent.com/Hcl192088/threads-fast-chat/main/threads-fast-chat.meta.js
 // @downloadURL  https://raw.githubusercontent.com/Hcl192088/threads-fast-chat/main/threads-fast-chat.user.js
-// @inject-into  page
+// @grant        none
 // @run-at       document-end
 // ==/UserScript==
 
 (function () {
+  function tcfMain() {
   'use strict';
 
   // ==================== 設定區 ====================
-  const SCRIPT_VERSION = '0.5.39';
+  const SCRIPT_VERSION = '0.5.40';
   const DEFAULT_EMOJIS = ['❤️', '🤣', '🔥', '👀', '🫠', '👍'];
   const STORAGE_KEYS = {
     fastMode: 'tcf_fast_mode',
@@ -4660,4 +4661,61 @@
   // 保底定期檢查（應對初次渲染延遲與新訊息掃描）
   setInterval(checkRoute, 1000);
   checkRoute();
+  }
+
+  // ==================== 啟動：盡量在網頁環境執行 ====================
+  // iPhone Safari 的 Userscripts 會把腳本放在隔離環境，讀不到 Threads 的 React 原生資料；
+  // 直接要求 @inject-into page 會被 Threads 的 CSP（禁止內嵌 script）擋掉而完全不執行。
+  // CSP 允許 blob: 與帶 nonce 的 script，因此由這裡把主程式載入網頁環境；都失敗才留在原環境執行。
+  const ROOT = document.documentElement;
+  if (window.__tcfBootstrapped) return;
+  window.__tcfBootstrapped = true;
+
+  const pageCode = `(function () {
+    var root = document.documentElement;
+    if (window.__tcfBootstrapped) { root.dataset.tcfPageProbe = 'shared'; return; }
+    window.__tcfBootstrapped = true;
+    root.dataset.tcfPageProbe = 'page';
+    root.dataset.tcfWorld = 'page';
+    (${tcfMain.toString()})();
+  })();`;
+
+  const injectIntoPage = (useBlob) => new Promise((resolve) => {
+    const s = document.createElement('script');
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      if (s.src) URL.revokeObjectURL(s.src);
+      s.remove();
+      resolve();
+    };
+    if (useBlob) {
+      s.src = URL.createObjectURL(new Blob([pageCode], { type: 'text/javascript' }));
+      s.onload = finish;
+      s.onerror = finish;
+      setTimeout(finish, 4000);
+      (document.head || ROOT).appendChild(s);
+    } else {
+      const nonced = document.querySelector('script[nonce]');
+      const nonce = nonced?.nonce || nonced?.getAttribute('nonce');
+      if (!nonce) return finish();
+      s.nonce = nonce;
+      s.textContent = pageCode;
+      (document.head || ROOT).appendChild(s);
+      finish();
+    }
+  });
+
+  (async () => {
+    try { await injectIntoPage(true); } catch (err) { console.warn('[ThreadsFastChat] blob inject failed:', err); }
+    if (!ROOT.dataset.tcfPageProbe) {
+      try { await injectIntoPage(false); } catch (err) { console.warn('[ThreadsFastChat] nonce inject failed:', err); }
+    }
+    const probe = ROOT.dataset.tcfPageProbe;
+    if (probe === 'page') return; // 主程式已在網頁環境執行
+    // shared：本來就在網頁環境（例如電腦 Tampermonkey）；其他：注入失敗，退回原環境
+    ROOT.dataset.tcfWorld = probe === 'shared' ? 'page' : 'content';
+    tcfMain();
+  })();
 })();
