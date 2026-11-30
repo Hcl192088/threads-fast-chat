@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         threads-fast-chat
 // @namespace    https://local.threads-fast-chat/
-// @version      0.5.41
+// @version      0.5.42
 // @description  Threads 網頁版聊天室加速（支援電腦與 iPhone Safari）：常駐一鍵表情列、🃏 Anki 字卡刷貼文模式（快捷鍵 1~6 選表情 + R 打字回覆 + 0ms 瞬切背景送出）、滑鼠懸停預覽、自動背景預載 0 閃動。
 // @author       Local
 // @match        https://www.threads.com/*
@@ -21,7 +21,7 @@
   'use strict';
 
   // ==================== 設定區 ====================
-  const SCRIPT_VERSION = '0.5.41';
+  const SCRIPT_VERSION = '0.5.42';
   const DEFAULT_EMOJIS = ['❤️', '🤣', '🔥', '👀', '🫠', '👍'];
   const STORAGE_KEYS = {
     fastMode: 'tcf_fast_mode',
@@ -945,6 +945,7 @@
   function isAnkiCardHandled(row) {
     if (!row) return false;
     if (row.repliedByMe) return true;
+    if (row.followingOwnReaction) return true;
     if (typeof row.ownReaction === 'string') return Boolean(row.ownReaction);
     return Boolean(row.hasReaction || row.reactions?.length);
   }
@@ -1753,6 +1754,23 @@
     return reactions.find((reaction) => reaction.sender_fbid === viewer.id) || null;
   }
 
+  // 接續訊息（同一人 60 秒內補的文字）上自己按的表情；undefined 代表無法判斷
+  function getFollowingOwnReaction(data) {
+    if (!data?.nextItem || !getFollowingMessageText(data)) return;
+    const nextRef = data.source.get(data.nextItem.__id)?.as_micg_interface?.__ref;
+    const nextMessage = data.source.get(nextRef);
+    if (!nextMessage) return;
+    const reaction = getOwnNativeReaction({ ...data, message: nextMessage });
+    return reaction === undefined ? undefined : (reaction?.reaction || '');
+  }
+
+  function getDomFollowingReactions(msgEl, grid) {
+    if (!msgEl || !grid) return [];
+    const msgs = Array.from(grid.querySelectorAll('div[data-message-id^="mid."]'));
+    const nextEl = msgs[msgs.indexOf(msgEl) + 1];
+    return nextEl ? detectNativeReactions(nextEl) : [];
+  }
+
   function hasOwnNativeReaction(msgEl, messageId, emoji) {
     const reaction = getOwnNativeReaction(getNativeMessageData(msgEl, messageId));
     return reaction === undefined ? undefined : normalizeEmoji(reaction?.reaction) === normalizeEmoji(emoji);
@@ -1967,6 +1985,9 @@
     const followingText = posts.length
       ? (nativeData ? getFollowingMessageText(nativeData) : getDomFollowingMessageText(msgEl, senderInfo, grid))
       : '';
+    // 原生資料：接續訊息有自己的表情就視為已處理；畫面推測：分不出是誰按的，只記錄供卡片標示
+    const followingOwnReaction = followingText && nativeData ? getFollowingOwnReaction(nativeData) : undefined;
+    const followingReactions = followingText && !nativeData ? getDomFollowingReactions(msgEl, grid) : [];
     const domSentAt = nativeData ? undefined : getDomMessageTimestamp(msgEl, grid);
     const baseSentAt = Number(nativeData?.item.as_micg_interface.timestamp_ms) || Date.parse(timestamp) || domSentAt;
     // 同時間分隔線下用 bottomOffset 微調毫秒差，確保由新到舊排序穩定
@@ -2010,6 +2031,8 @@
       ...senderInfo,
       text,
       followingText,
+      ...(followingOwnReaction !== undefined ? { followingOwnReaction } : {}),
+      followingReactions,
       posts,
       hasPost: posts.length > 0,
       reactions,
@@ -3522,7 +3545,7 @@
     ankiState.deck = filtered;
     const current = filtered[ankiState.index];
     if (!resetIndex && current && current.messageId === prevCardId) {
-      const contentOf = (row) => [row.sender, row.text, row.followingText, row.posts];
+      const contentOf = (row) => [row.sender, row.text, row.followingText, row.followingReactions, row.posts];
       const badgeOf = (row) => [row.reactions, row.doneInSession];
       if (JSON.stringify(contentOf(previousCard)) === JSON.stringify(contentOf(current))) {
         updateAnkiProgress(ankiState.index + 1, filtered.length);
@@ -3747,7 +3770,7 @@
         </div>
         ${card.followingText ? `
           <section class="tcf-anki-post-section">
-            <h3>接續訊息</h3>
+            <h3>接續訊息${card.followingReactions?.length ? `　<span class="tcf-anki-done-tag">接續訊息已有表情：${escapeHtml(card.followingReactions.join(' '))}（無法確認是誰按的）</span>` : ''}</h3>
             <div class="tcf-anki-text">${escapeHtml(card.followingText)}</div>
           </section>` : ''}
         ${sharedParent ? sharedPostHtml : parentsHtml + postHtml}
