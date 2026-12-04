@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         threads-fast-chat
 // @namespace    https://local.threads-fast-chat/
-// @version      0.5.42
+// @version      0.5.43
 // @description  Threads 網頁版聊天室加速（支援電腦與 iPhone Safari）：常駐一鍵表情列、🃏 Anki 字卡刷貼文模式（快捷鍵 1~6 選表情 + R 打字回覆 + 0ms 瞬切背景送出）、滑鼠懸停預覽、自動背景預載 0 閃動。
 // @author       Local
 // @match        https://www.threads.com/*
@@ -21,7 +21,7 @@
   'use strict';
 
   // ==================== 設定區 ====================
-  const SCRIPT_VERSION = '0.5.42';
+  const SCRIPT_VERSION = '0.5.43';
   const DEFAULT_EMOJIS = ['❤️', '🤣', '🔥', '👀', '🫠', '👍'];
   const STORAGE_KEYS = {
     fastMode: 'tcf_fast_mode',
@@ -737,6 +737,30 @@
       word-break: break-word;
       color: #f4f4f5;
     }
+    .tcf-anki-msg-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .tcf-anki-msg-bubble {
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      border-radius: 12px;
+      padding: 10px 14px;
+      font-size: 16px;
+      line-height: 1.6;
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: #fafafa;
+    }
+    .tcf-anki-reply-section {
+      border-color: rgba(147, 197, 253, 0.35);
+      background: rgba(59, 130, 246, 0.08);
+    }
+    .tcf-anki-reply-target {
+      border-left: 3px solid rgba(147, 197, 253, 0.7);
+      background: rgba(255, 255, 255, 0.03);
+    }
     .tcf-anki-media {
       display: flex;
       flex-shrink: 0;
@@ -944,6 +968,7 @@
 
   function isAnkiCardHandled(row) {
     if (!row) return false;
+    if (row.groupHandled) return true;
     if (row.repliedByMe) return true;
     if (row.followingOwnReaction) return true;
     if (typeof row.ownReaction === 'string') return Boolean(row.ownReaction);
@@ -996,7 +1021,8 @@
   }
 
   function isAnkiSourceCard(row) {
-    return row.sentByViewer === false && row.hasPost && row.posts?.length && !row.isReplyMessage;
+    if (!row || row.sentByViewer !== false) return false;
+    return Boolean((row.hasPost && row.posts?.length) || (row.text && row.text.trim()));
   }
 
   async function pruneAnkiCache(rows, expireByAge) {
@@ -1007,7 +1033,7 @@
     for (const row of rows) {
       if (expireByAge && now - (row.processedAt || messageTime(row)) >= 30 * DAY_MS) {
         deletes.add(row.key);
-      } else if (row.posts?.length) {
+      } else if (row.posts?.length || isAnkiSourceCard(row)) {
         if (row.processedAt && now - row.processedAt >= 7 * DAY_MS) {
           writes.push(compactProcessedCard(row));
         } else {
@@ -1776,6 +1802,62 @@
     return reaction === undefined ? undefined : normalizeEmoji(reaction?.reaction) === normalizeEmoji(emoji);
   }
 
+  function buildPostRecordFromObj(postObj, parentObj) {
+    const summary = summarizePostObj(postObj);
+    if (!summary) return null;
+    const url = summary.author && summary.code
+      ? `${location.origin}/${summary.author}/post/${summary.code}`
+      : (summary.code ? `${location.origin}/post/${summary.code}` : '');
+    const record = {
+      url,
+      code: summary.code,
+      author: summary.author,
+      avatar: summary.avatar,
+      excerpt: summary.text,
+      imgUrl: summary.media?.find((m) => m.type === 'image')?.url || '',
+      media: summary.media || [],
+    };
+    if (parentObj) {
+      const parentSummary = summarizePostObj(parentObj);
+      if (parentSummary) record.sharedParent = parentSummary;
+    }
+    return record;
+  }
+
+  function getNativeReplyTarget(data) {
+    if (!data) return null;
+    const { source, viewerIgId, message } = data;
+    const repliedMsg = source.get(message.replied_to_message?.__ref);
+    if (!repliedMsg) return null;
+
+    const target = {
+      messageId: repliedMsg.message_id || '',
+    };
+    const repliedUser = source.get(repliedMsg.sender?.__ref);
+    if (repliedUser?.igid) {
+      target.sentByViewer = String(repliedUser.igid) === String(viewerIgId);
+      target.sender = target.sentByViewer
+        ? '你自己'
+        : (repliedUser.username ? `@${repliedUser.username}` : getChatPartnerName());
+    }
+    const content = source.get(repliedMsg.content?.__ref);
+    if (content?.threads_post_json) {
+      try {
+        const postObj = JSON.parse(content.threads_post_json);
+        const parentRef = source.get(content.parent_post?.__ref);
+        const parentObj = parentRef?.threads_post_json ? JSON.parse(parentRef.threads_post_json) : null;
+        const post = buildPostRecordFromObj(postObj, parentObj);
+        if (post) target.post = post;
+      } catch (error) {
+        console.warn('[ThreadsFastChat] replied post JSON invalid:', error);
+      }
+    }
+    if (content?.text_body) {
+      target.text = content.text_body.trim().slice(0, 500);
+    }
+    return target;
+  }
+
   function prioritizeSharedReply(posts, data) {
     if (posts.length < 2) return;
     if (data) {
@@ -1941,22 +2023,48 @@
     }
 
     const nativeData = getNativeMessageData(msgEl, messageId);
-    prioritizeSharedReply(posts, nativeData);
+    const nativeContent = nativeData ? nativeData.source.get(nativeData.message.content?.__ref) : null;
+    const nativeReplyTarget = getNativeReplyTarget(nativeData);
     const nativeSender = getNativeMessageSender(nativeData);
     const senderInfo = typeof nativeSender.sentByViewer === 'boolean'
       ? nativeSender
       : getDomMessageSender(msgEl);
-    const repliedToMessageId = nativeData?.source.get(nativeData.message.replied_to_message?.__ref)?.message_id;
-    const ownReaction = posts.length ? getOwnNativeReaction(nativeData) : undefined;
-    // 一般文字（排除貼文卡片內的文字）
-    const textParts = [];
-    msgEl.querySelectorAll('span[dir="auto"]').forEach((span) => {
-      if (span.closest('a[href*="/post/"]')) return;
-      if (span.closest('[data-tcf-bar="1"]')) return;
-      const t = span.textContent.trim();
-      if (t) textParts.push(t);
-    });
-    const text = textParts.join('\n').slice(0, 500);
+    const repliedToMessageId = nativeReplyTarget?.messageId;
+    const ownReaction = nativeData ? getOwnNativeReaction(nativeData) : undefined;
+
+    // 偵測此訊息是否為「回覆某則訊息/貼文」（Threads 繁中可能是「你已回覆」「已回覆」「回覆了」）
+    const rawMsgText = (msgEl.textContent || '').trim();
+    const isReplyMessage = Boolean(repliedToMessageId) || /已回覆|回覆了|replied/i.test(rawMsgText);
+
+    // 若原生資料明確標示本則為純文字訊息（例如回覆別人的貼文），DOM 抓到的貼文連結屬於被回覆目標，非本則新轉發的貼文
+    let repliedTo = nativeReplyTarget ? { ...nativeReplyTarget } : null;
+    if (nativeContent?.__typename === 'THMessageTextContent') {
+      if (posts.length && repliedTo && !repliedTo.post) {
+        repliedTo.post = posts[0];
+      }
+      posts.length = 0;
+    } else if (!nativeData && isReplyMessage && posts.length) {
+      // DOM 備援（iPhone）：回覆貼文訊息內的 a[href*="/post/"] 通常是被回覆的原貼文卡片
+      repliedTo = { post: posts[0] };
+      posts.length = 0;
+    } else {
+      prioritizeSharedReply(posts, nativeData);
+    }
+
+    // 一般文字（有 nativeData 純文字本文時優先用原生文字，避免混入「已回覆你」或引用預覽文字）
+    let text = '';
+    if (nativeContent?.__typename === 'THMessageTextContent' && typeof nativeContent.text_body === 'string') {
+      text = nativeContent.text_body.trim().slice(0, 500);
+    } else {
+      const textParts = [];
+      msgEl.querySelectorAll('span[dir="auto"]').forEach((span) => {
+        if (span.closest('a[href*="/post/"]')) return;
+        if (span.closest('[data-tcf-bar="1"], div[role="gridcell"]')) return;
+        const t = span.textContent.trim();
+        if (t) textParts.push(t);
+      });
+      text = textParts.join('\n').slice(0, 500);
+    }
 
     // 時間
     // 排除轉發貼文卡片內的 <time>（那是貼文發文時間，不是訊息送出時間）
@@ -1966,10 +2074,6 @@
 
     // 原生表情反應狀態與距底部偏移（供 Anki 刷卡過濾與定位使用）
     const reactions = detectNativeReactions(msgEl);
-
-    // 偵測此訊息是否為「回覆某則訊息/貼文」（Threads 繁中可能是「你已回覆」「已回覆」「回覆了」）
-    const rawMsgText = (msgEl.textContent || '').trim();
-    const isReplyMessage = Boolean(repliedToMessageId) || /已回覆|回覆了|replied/i.test(rawMsgText);
 
     const grid = getMessageGrid();
     let bottomOffset = null;
@@ -1996,7 +2100,7 @@
       : undefined;
 
     let replyMeta;
-    if (isReplyMessage && senderInfo.sentByViewer && !repliedToMessageId) {
+    if (isReplyMessage && !repliedToMessageId) {
       const replyCodes = Array.from(
         new Set(
           Array.from(msgEl.querySelectorAll('a[href*="/post/"]'))
@@ -2040,8 +2144,9 @@
       ...(ownReaction === undefined ? {} : { ownReaction: ownReaction?.reaction || '' }),
       ...(ownReaction?.reaction_timestamp_ms ? { processedAt: Number(ownReaction.reaction_timestamp_ms) } : {}),
       repliedToMessageId,
+      ...(repliedTo ? { repliedTo } : {}),
       isReplyMessage,
-      ...(isReplyMessage && senderInfo.sentByViewer && !repliedToMessageId ? { replyRawText: rawMsgText.slice(0, 300) } : {}),
+      ...(isReplyMessage && !repliedToMessageId ? { replyRawText: rawMsgText.slice(0, 300) } : {}),
       ...(replyMeta ? { replyMeta } : {}),
       bottomOffset,
       timestamp,
@@ -3318,7 +3423,7 @@
     const filterBtn = document.getElementById('tcf-anki-filter');
     filterBtn.addEventListener('click', async () => {
       ankiState.onlyUnhandled = !ankiState.onlyUnhandled;
-      filterBtn.textContent = ankiState.onlyUnhandled ? '僅未處理' : '全部貼文';
+      filterBtn.textContent = ankiState.onlyUnhandled ? '僅未處理' : '全部訊息';
       filterBtn.classList.toggle('tcf-active', ankiState.onlyUnhandled);
       await rebuildAnkiDeck(true);
     });
@@ -3413,7 +3518,7 @@
         if (e.key === 'o' || e.key === 'O' || e.key === 'p' || e.key === 'P') {
           const card = ankiState.deck[ankiState.index];
           const openParent = e.key === 'p' || e.key === 'P' || e.shiftKey;
-          const url = (openParent && getSharedAnkiParentUrl(card)) || card?.posts?.[0]?.url;
+          const url = (openParent && getSharedAnkiParentUrl(card)) || getPrimaryAnkiPost(card)?.url;
           if (url) {
             e.preventDefault();
             window.open(url, '_blank', 'noopener,noreferrer');
@@ -3483,7 +3588,7 @@
       return 0;
     };
     const newlyReplied = cachedRows.filter((row) => {
-      if (!row.posts?.length || row.repliedByMe) return false;
+      if (row.sentByViewer !== false || row.repliedByMe) return false;
       if (repliedIds.has(row.messageId)) return true;
       const domTime = matchDomReplyTime(row);
       if (domTime) {
@@ -3503,12 +3608,151 @@
     const previousCard = previousDeck[ankiState.index];
     const prevCardId = previousCard?.messageId;
 
-    const sourceCards = new Map(rows.filter(isAnkiSourceCard).map((card) => [card.messageId, card]));
+    const rowById = new Map(rows.map((row) => [row.messageId, row]));
+    const resolveReplyTarget = (row) => {
+      if (!row?.isReplyMessage) return null;
+      const base = row.repliedTo ? { ...row.repliedTo } : {};
+      let src = row.repliedToMessageId ? rowById.get(row.repliedToMessageId) : null;
+      if (!src && (row.replyMeta || row.replyRawText)) {
+        const repTime = messageTime(row);
+        const repRaw = (row.replyRawText || '').toLowerCase();
+        let best = null;
+        let bestScore = 0;
+        for (const cand of rows) {
+          if (cand.messageId === row.messageId) continue;
+          const candTime = messageTime(cand);
+          if (repTime && candTime && candTime > repTime + 300_000) continue;
+          let score = 0;
+          const candCodes = (cand.posts || []).map((p) => extractPostCode(p.url)).filter(Boolean);
+          const candImgs = (cand.posts || []).map((p) => p.imgUrl).filter(Boolean);
+          const candAuthor = (cand.posts?.[0]?.author || '').toLowerCase();
+          if (row.replyMeta?.codes?.length && candCodes.some((c) => row.replyMeta.codes.includes(c))) score = 100;
+          else if (row.replyMeta?.imgs?.length && candImgs.some((img) => row.replyMeta.imgs.includes(img))) score = 80;
+          else if (candAuthor && (row.replyMeta?.authors?.includes(candAuthor) || repRaw.includes(candAuthor))) {
+            const excerpt = (cand.posts?.[0]?.excerpt || '').trim().slice(0, 30).toLowerCase();
+            if (!excerpt || repRaw.includes(excerpt)) score = 60;
+          } else {
+            const needle = (cand.posts?.[0]?.excerpt || cand.text || '').trim().slice(0, 32).toLowerCase();
+            if (needle.length >= 8 && repRaw.includes(needle)) score = 40;
+          }
+          if (score > 0) {
+            // 同分優先選時間最接近的訊息
+            if (score > bestScore || (score === bestScore && candTime > messageTime(best))) {
+              best = cand;
+              bestScore = score;
+            }
+          }
+        }
+        src = best;
+      }
+      if (src) {
+        if (!base.messageId) base.messageId = src.messageId;
+        if (typeof base.sentByViewer !== 'boolean' && typeof src.sentByViewer === 'boolean') {
+          base.sentByViewer = src.sentByViewer;
+        }
+        if (!base.sender && src.sender) base.sender = src.sender;
+        if (!base.post && src.posts?.[0]) base.post = src.posts[0];
+        if (!base.text && src.text) base.text = src.text;
+      }
+      return (base.post || base.text || base.messageId || base.sender) ? base : null;
+    };
+
+    // 按時間由舊到新分群：
+    // 1. 對方貼文/回覆後面 3 分鐘內連續補的純文字全部併入同一張卡的 followingText
+    // 2. 對方單獨連續傳的純文字（1~N 句，間隔 <= 3 分鐘）合併成一張純文字卡，以最後一句作為操作目標
+    const MERGE_WINDOW_MS = 180_000;
+    const chronological = [...rows].sort((a, b) => messageTime(a) - messageTime(b));
+    const groupedCards = [];
+    let activeGroup = null;
+
+    const finalizeGroup = (group) => {
+      if (!group) return;
+      const baseCard = group.card;
+      const followingText = group.followingLines.length
+        ? group.followingLines.join('\n')
+        : (baseCard.followingText || '');
+      const card = {
+        ...baseCard,
+        cardType: group.cardType,
+        groupedMessageIds: group.groupedMessageIds,
+        textLines: group.textLines,
+        followingText,
+        followingReactions: group.followingReactions,
+        reactions: group.reactions,
+        groupHandled: group.groupHandled,
+        ...(group.repliedTo ? { repliedTo: group.repliedTo } : {}),
+      };
+      groupedCards.push(card);
+    };
+
+    for (const row of chronological) {
+      if (row.sentByViewer === true || !isAnkiSourceCard(row)) {
+        if (activeGroup) {
+          finalizeGroup(activeGroup);
+          activeGroup = null;
+        }
+        continue;
+      }
+      const isPlainText = !(row.hasPost && row.posts?.length) && !row.isReplyMessage;
+      const rowTime = messageTime(row);
+      const sameSender = Boolean(
+        activeGroup &&
+        (!row.senderId || !activeGroup.senderId || row.senderId === activeGroup.senderId)
+      );
+      const withinWindow = Boolean(
+        activeGroup &&
+        rowTime &&
+        activeGroup.lastTime &&
+        rowTime >= activeGroup.lastTime &&
+        rowTime - activeGroup.lastTime <= MERGE_WINDOW_MS
+      );
+
+      if (activeGroup && isPlainText && sameSender && withinWindow) {
+        activeGroup.groupedMessageIds.push(row.messageId);
+        activeGroup.lastTime = rowTime;
+        if (isAnkiCardHandled(row)) activeGroup.groupHandled = true;
+        if (activeGroup.cardType === 'text') {
+          if (row.text) activeGroup.textLines.push(row.text);
+          // 連續純文字以最後一句當互動目標（對最後一句按表情/回覆最自然）
+          activeGroup.card = row;
+          const mergedReactions = new Set([...activeGroup.reactions, ...(row.reactions || [])]);
+          activeGroup.reactions = Array.from(mergedReactions);
+        } else {
+          if (row.text) activeGroup.followingLines.push(row.text);
+          const mergedFollow = new Set([...activeGroup.followingReactions, ...(row.reactions || [])]);
+          activeGroup.followingReactions = Array.from(mergedFollow);
+        }
+        continue;
+      }
+
+      if (activeGroup) finalizeGroup(activeGroup);
+      const cardType = row.hasPost && row.posts?.length
+        ? 'post'
+        : (row.isReplyMessage ? 'reply' : 'text');
+      const repliedTo = cardType === 'reply' ? resolveReplyTarget(row) : null;
+      activeGroup = {
+        card: row,
+        cardType,
+        senderId: row.senderId || '',
+        lastTime: rowTime,
+        groupedMessageIds: [row.messageId],
+        textLines: cardType === 'text' && row.text ? [row.text] : [],
+        followingLines: [],
+        followingReactions: [...(row.followingReactions || [])],
+        reactions: [...(row.reactions || [])],
+        groupHandled: isAnkiCardHandled(row),
+        repliedTo,
+      };
+    }
+    if (activeGroup) finalizeGroup(activeGroup);
+
+    const sourceCards = new Map(groupedCards.map((card) => [card.messageId, card]));
     const handledThisRound = new Set();
     if (!resetIndex) {
       // 這輪已處理的卡保留在導航順序裡，重新開啟或切換篩選時再重新選卡。
       for (const previous of previousDeck) {
-        if (!ankiState.handledIds.has(previous.messageId)) continue;
+        const prevGroupIds = previous.groupedMessageIds || [previous.messageId];
+        if (!prevGroupIds.some((id) => ankiState.handledIds.has(id))) continue;
         handledThisRound.add(previous.messageId);
         const latest = sourceCards.get(previous.messageId) || previous;
         sourceCards.set(previous.messageId, { ...latest, doneInSession: true });
@@ -3522,7 +3766,8 @@
       .filter((r) => {
         if (!ankiState.onlyUnhandled) return true;
         if (handledThisRound.has(r.messageId)) return true;
-        if (ankiState.handledIds.has(r.messageId)) return false;
+        const ids = r.groupedMessageIds || [r.messageId];
+        if (ids.some((id) => ankiState.handledIds.has(id))) return false;
         if (windowCutoff && messageTime(r) && messageTime(r) < windowCutoff) return false;
         return !isAnkiCardHandled(r);
       })
@@ -3545,7 +3790,16 @@
     ankiState.deck = filtered;
     const current = filtered[ankiState.index];
     if (!resetIndex && current && current.messageId === prevCardId) {
-      const contentOf = (row) => [row.sender, row.text, row.followingText, row.followingReactions, row.posts];
+      const contentOf = (row) => [
+        row.cardType,
+        row.sender,
+        row.text,
+        row.textLines,
+        row.followingText,
+        row.followingReactions,
+        row.posts,
+        row.repliedTo,
+      ];
       const badgeOf = (row) => [row.reactions, row.doneInSession];
       if (JSON.stringify(contentOf(previousCard)) === JSON.stringify(contentOf(current))) {
         updateAnkiProgress(ankiState.index + 1, filtered.length);
@@ -3566,15 +3820,23 @@
     return card?.reactions?.length ? `已有表情：${escapeHtml(card.reactions.join(' '))}` : '尚未按表情';
   }
 
+  function getPrimaryAnkiPost(card) {
+    return card?.posts?.[0] || card?.repliedTo?.post || null;
+  }
+
   function getSharedAnkiParentUrl(card) {
-    const parent = card?.posts?.[0]?.sharedParent;
-    return parent && card.posts.find((post) => extractPostCode(post.url) === parent.code)?.url;
+    const primary = getPrimaryAnkiPost(card);
+    const parent = primary?.sharedParent;
+    if (!parent) return '';
+    const fromPosts = card.posts?.find((post) => extractPostCode(post.url) === parent.code)?.url;
+    if (fromPosts) return fromPosts;
+    return parent.author && parent.code ? `${location.origin}/${parent.author}/post/${parent.code}` : '';
   }
 
   function prefetchNextAnkiCards() {
     for (let offset = 0; offset <= 3; offset++) {
       const c = ankiState.deck[ankiState.index + offset];
-      const url = c?.posts?.[0]?.url;
+      const url = getPrimaryAnkiPost(c)?.url;
       if (url && !postPreviewCache.has(url)) {
         fetchPostPreview(url);
       }
@@ -3610,8 +3872,8 @@
       cardEl.innerHTML = `
         <div class="tcf-empty">
           這台裝置目前還沒有待刷字卡。<br><br>
-          點上方 <strong>「⚡ 往前撈 5 頁」</strong> 可以繼續往更舊的聊天紀錄裡抓出還沒按過表情的貼文，<br>
-           或切換 <strong>「全部貼文」</strong> 瀏覽收到的貼文。
+          點上方 <strong>「⚡ 往前撈 5 頁」</strong> 可以繼續往更舊的聊天紀錄裡抓出還沒處理的貼文與訊息，<br>
+           或切換 <strong>「全部訊息」</strong> 瀏覽收到的內容。
         </div>`;
       return;
     }
@@ -3619,7 +3881,71 @@
     const idx = Math.max(0, Math.min(ankiState.index, total - 1));
     ankiState.index = idx;
     const card = ankiState.deck[idx];
-    const primaryPost = card.posts[0];
+    const cardType = card.cardType || (card.posts?.length ? 'post' : (card.isReplyMessage ? 'reply' : 'text'));
+    const primaryPost = getPrimaryAnkiPost(card);
+    const reactionBadges = formatAnkiReactionBadges(card);
+
+    const renderBubbleLines = (lines) => {
+      const clean = (lines || []).map((s) => (s || '').trim()).filter(Boolean);
+      if (!clean.length) return '<div class="tcf-anki-text">(無文字內容)</div>';
+      return `<div class="tcf-anki-msg-stack">${clean
+        .map((line) => `<div class="tcf-anki-msg-bubble">${escapeHtml(line)}</div>`)
+        .join('')}</div>`;
+    };
+
+    const splitLines = (str) => (str || '').split('\n').map((s) => s.trim()).filter(Boolean);
+
+    // 情況 1：純文字卡（單句或連續多句）或「回覆純文字 / 未找到原貼文的回覆卡」
+    if (!primaryPost) {
+      updateAnkiProgress(idx + 1, total);
+      const scrollTop = preserveScroll ? cardEl.scrollTop : 0;
+      if (cardType === 'reply') {
+        const replyLines = [card.text, ...splitLines(card.followingText)].filter(Boolean);
+        const targetTitle = card.repliedTo?.sentByViewer === true
+          ? '↩️ 針對你傳的訊息'
+          : (card.repliedTo?.sender ? `↩️ 針對 ${escapeHtml(card.repliedTo.sender)} 的訊息` : '↩️ 針對的原訊息');
+        const targetImgs = card.replyMeta?.imgs?.length
+          ? `<div class="tcf-anki-media${card.replyMeta.imgs.length > 1 ? ' tcf-multi' : ''}">${card.replyMeta.imgs
+              .map((src) => `<img src="${escapeHtml(src)}" loading="eager" decoding="async" />`)
+              .join('')}</div>`
+          : '';
+        const targetBody = card.repliedTo?.text
+          ? `<div class="tcf-anki-text">${escapeHtml(card.repliedTo.text)}</div>`
+          : `${targetImgs}<div class="tcf-pv-loading">${card.replyRawText ? escapeHtml(card.replyRawText) : '原貼文／訊息尚未快取，可點「跳到聊天室訊息」或「往前撈 5 頁」補齊'}</div>`;
+
+        cardEl.innerHTML = `
+          <div class="tcf-anki-chat-meta">
+            <span>↩️ 回覆訊息：<strong>${escapeHtml(card.sender || '對方')}</strong></span>
+            <span data-anki-reaction-badge="1">${reactionBadges}</span>
+            <button id="tcf-anki-jump" class="tcf-anki-btn" type="button">跳到聊天室訊息</button>
+          </div>
+          <section class="tcf-anki-post-section tcf-anki-reply-section">
+            <h3>💬 對方的回覆${card.followingReactions?.length ? `　<span class="tcf-anki-done-tag">接續訊息已有表情：${escapeHtml(card.followingReactions.join(' '))}（無法確認是誰按的）</span>` : ''}</h3>
+            ${renderBubbleLines(replyLines)}
+          </section>
+          <section class="tcf-anki-post-section tcf-anki-reply-target">
+            <h3>${targetTitle}</h3>
+            ${targetBody}
+          </section>`;
+      } else {
+        const lines = card.textLines?.length ? card.textLines : splitLines(card.text);
+        cardEl.innerHTML = `
+          <div class="tcf-anki-chat-meta">
+            <span>💬 訊息：<strong>${escapeHtml(card.sender || '對方')}</strong>${lines.length > 1 ? `（連傳 ${lines.length} 句）` : ''}</span>
+            <span data-anki-reaction-badge="1">${reactionBadges}</span>
+            <button id="tcf-anki-jump" class="tcf-anki-btn" type="button">跳到聊天室訊息</button>
+          </div>
+          <section class="tcf-anki-post-section">
+            <h3>💬 對方傳的訊息</h3>
+            ${renderBubbleLines(lines)}
+          </section>`;
+      }
+      cardEl.scrollTop = scrollTop;
+      document.getElementById('tcf-anki-jump')?.addEventListener('click', () => jumpToAnkiMessage(card));
+      prefetchNextAnkiCards();
+      return;
+    }
+
     const sharedParent = primaryPost.sharedParent;
     const parentUrl = getSharedAnkiParentUrl(card);
     let parentPreview = parentUrl ? postPreviewCache.get(parentUrl) : null;
@@ -3738,7 +4064,8 @@
            </div>`
         : '';
 
-      const reactionBadges = formatAnkiReactionBadges(card);
+      const reactionBadgesNow = formatAnkiReactionBadges(card);
+      const isReplyToPost = cardType === 'reply';
 
       const author = postData.author || primaryPost.author || 'Threads 貼文';
       const postHtml = `
@@ -3755,27 +4082,51 @@
         <section class="tcf-anki-post-section" data-anki-part="parent">${parentHtml}</section>
         <section class="tcf-anki-post-section" data-anki-part="reply">${replyHtml}</section>` : '';
 
-      if (changedPart === 'reply' && sharedParent) {
+      if (changedPart === 'reply' && (sharedParent || isReplyToPost)) {
         const replySection = cardEl.querySelector('[data-anki-part="reply"]');
         const repliesSection = cardEl.querySelector('[data-anki-part="replies"]');
-        if (replySection) replySection.innerHTML = replyHtml;
+        if (replySection) replySection.innerHTML = sharedParent ? replyHtml : `${parentsHtml}${postHtml}`;
         if (repliesSection) repliesSection.innerHTML = repliesHtml;
       } else {
         const scrollTop = preserveScroll || rendered ? cardEl.scrollTop : 0;
-        cardEl.innerHTML = `
-        <div class="tcf-anki-chat-meta">
-          <span>轉發者：<strong>${escapeHtml(card.sender)}</strong> ${card.text ? `「${escapeHtml(card.text.slice(0, 80))}」` : ''}</span>
-          <span data-anki-reaction-badge="1">${reactionBadges}</span>
-          <button id="tcf-anki-jump" class="tcf-anki-btn" type="button">跳到聊天室訊息</button>
-        </div>
-        ${card.followingText ? `
-          <section class="tcf-anki-post-section">
-            <h3>接續訊息${card.followingReactions?.length ? `　<span class="tcf-anki-done-tag">接續訊息已有表情：${escapeHtml(card.followingReactions.join(' '))}（無法確認是誰按的）</span>` : ''}</h3>
-            <div class="tcf-anki-text">${escapeHtml(card.followingText)}</div>
-          </section>` : ''}
-        ${sharedParent ? sharedPostHtml : parentsHtml + postHtml}
-        ${sharedParent ? `<div data-anki-part="replies" style="display:contents">${repliesHtml}</div>` : repliesHtml}
-        `;
+        const followLines = splitLines(card.followingText);
+        if (isReplyToPost) {
+          const replyLines = [card.text, ...followLines].filter(Boolean);
+          const targetLabel = card.repliedTo?.sentByViewer === true
+            ? '↩️ 針對你傳的貼文'
+            : (card.repliedTo?.sender ? `↩️ 針對 ${escapeHtml(card.repliedTo.sender)} 傳的貼文` : '↩️ 針對的原貼文');
+          cardEl.innerHTML = `
+          <div class="tcf-anki-chat-meta">
+            <span>↩️ 回覆貼文：<strong>${escapeHtml(card.sender || '對方')}</strong></span>
+            <span data-anki-reaction-badge="1">${reactionBadgesNow}</span>
+            <button id="tcf-anki-jump" class="tcf-anki-btn" type="button">跳到聊天室訊息</button>
+          </div>
+          <section class="tcf-anki-post-section tcf-anki-reply-section">
+            <h3>💬 對方的回覆${card.followingReactions?.length ? `　<span class="tcf-anki-done-tag">接續訊息已有表情：${escapeHtml(card.followingReactions.join(' '))}（無法確認是誰按的）</span>` : ''}</h3>
+            ${renderBubbleLines(replyLines)}
+          </section>
+          <section class="tcf-anki-post-section tcf-anki-reply-target">
+            <h3>${targetLabel}</h3>
+            ${sharedParent ? sharedPostHtml : `<div data-anki-part="reply" style="display:contents">${parentsHtml}${postHtml}</div>`}
+          </section>
+          <div data-anki-part="replies" style="display:contents">${repliesHtml}</div>
+          `;
+        } else {
+          cardEl.innerHTML = `
+          <div class="tcf-anki-chat-meta">
+            <span>轉發者：<strong>${escapeHtml(card.sender)}</strong> ${card.text ? `「${escapeHtml(card.text.slice(0, 80))}」` : ''}</span>
+            <span data-anki-reaction-badge="1">${reactionBadgesNow}</span>
+            <button id="tcf-anki-jump" class="tcf-anki-btn" type="button">跳到聊天室訊息</button>
+          </div>
+          ${followLines.length ? `
+            <section class="tcf-anki-post-section">
+              <h3>接續訊息${followLines.length > 1 ? `（共 ${followLines.length} 句）` : ''}${card.followingReactions?.length ? `　<span class="tcf-anki-done-tag">接續訊息已有表情：${escapeHtml(card.followingReactions.join(' '))}（無法確認是誰按的）</span>` : ''}</h3>
+              ${followLines.length > 1 ? renderBubbleLines(followLines) : `<div class="tcf-anki-text">${escapeHtml(followLines[0])}</div>`}
+            </section>` : ''}
+          ${sharedParent ? sharedPostHtml : parentsHtml + postHtml}
+          ${sharedParent ? `<div data-anki-part="replies" style="display:contents">${repliesHtml}</div>` : repliesHtml}
+          `;
+        }
         cardEl.scrollTop = scrollTop;
         rendered = true;
         document.getElementById('tcf-anki-jump')?.addEventListener('click', () => jumpToAnkiMessage(card));
@@ -3790,13 +4141,16 @@
       }
     };
 
-    const cached = postPreviewCache.get(primaryPost.url);
+    const cached = primaryPost.url ? postPreviewCache.get(primaryPost.url) : null;
     let postData = cached || {
       author: primaryPost.author,
+      avatar: primaryPost.avatar || '',
       text: primaryPost.excerpt,
-      media: primaryPost.imgUrl ? [{ type: 'image', url: primaryPost.imgUrl }] : [],
+      media: primaryPost.media?.length
+        ? primaryPost.media
+        : (primaryPost.imgUrl ? [{ type: 'image', url: primaryPost.imgUrl }] : []),
     };
-    let postLoading = !cached;
+    let postLoading = Boolean(primaryPost.url && !cached);
     renderBody(postData, postLoading);
     const tasks = [];
     if (postLoading) {
@@ -4242,6 +4596,9 @@
             : { repliedByMe: true };
           await saveMessagesBatch([{ key, threadId, messageId, processedAt, ...processed }]);
           ankiState.handledIds.add(job.card.messageId);
+          for (const gid of job.card.groupedMessageIds || []) {
+            ankiState.handledIds.add(gid);
+          }
         } catch (err) {
           lastFailReason = err?.message || String(err);
           console.error('[ThreadsFastChat] queue job failed:', err);
