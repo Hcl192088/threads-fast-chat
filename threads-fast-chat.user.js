@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         threads-fast-chat
 // @namespace    https://local.threads-fast-chat/
-// @version      0.5.45
+// @version      0.5.46
 // @description  Threads 網頁版聊天室加速（支援電腦與 iPhone Safari）：常駐一鍵表情列、🃏 Anki 字卡刷貼文模式（快捷鍵 1~6 選表情 + R 打字回覆 + 0ms 瞬切背景送出）、滑鼠懸停預覽、自動背景預載 0 閃動。
 // @author       Local
 // @match        https://www.threads.com/*
@@ -21,7 +21,7 @@
   'use strict';
 
   // ==================== 設定區 ====================
-  const SCRIPT_VERSION = '0.5.45';
+  const SCRIPT_VERSION = '0.5.46';
   const DEFAULT_EMOJIS = ['❤️', '🤣', '🔥', '👀', '🫠', '👍'];
   const STORAGE_KEYS = {
     fastMode: 'tcf_fast_mode',
@@ -1269,16 +1269,23 @@
     return null;
   }
 
-  async function triggerLongPressFallback(msgEl, existingMenus) {
+  async function triggerLongPressFallback(msgEl, existingMenus, menuReadyCheck = null) {
     // 行動版 iOS Safari 備援：派發真正的 TouchEvent + PointerEvent 長按，於選單一出現就立刻結束等待
+    // 優先打在貼文卡片或實際文字氣泡正中央，避免純文字/回覆訊息長按到空白處喚不出選單
+    const textSpan = msgEl
+      ? Array.from(msgEl.querySelectorAll('span[dir="auto"]')).find(
+          (s) => !s.closest('[data-tcf-bar="1"], div[role="gridcell"]') && (s.textContent || '').trim()
+        )
+      : null;
     const target =
       msgEl?.querySelector('a[href*="/post/"]') ||
+      textSpan ||
       msgEl?.firstElementChild?.firstElementChild?.firstElementChild ||
       msgEl;
     if (!target) return;
     const rect = target.getBoundingClientRect();
-    const cx = rect.left + Math.min(rect.width / 2, 60);
-    const cy = rect.top + Math.min(rect.height / 2, 30);
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
     const common = {
       bubbles: true,
       cancelable: true,
@@ -1320,9 +1327,10 @@
     target.dispatchEvent(new PointerEvent('pointerdown', common));
     target.dispatchEvent(new MouseEvent('mousedown', common));
 
+    const checkReady = menuReadyCheck || (() => findNewReactionMenu(existingMenus));
     const start = Date.now();
-    while (Date.now() - start < 550) {
-      if (findNewReactionMenu(existingMenus)) break;
+    while (Date.now() - start < 650) {
+      if (checkReady()) break;
       await sleep(25);
     }
 
@@ -4375,12 +4383,27 @@
     const data = getNativeMessageData(msgEl, messageId);
     const list = grid && getNativeHistoryList(grid);
     const hasNative = Boolean(data && list);
-    // 1. 掛載原生 hover gridcell 並點擊回覆鈕；手機環境若無 hover gridcell 則改用長按選單備援
+    // 1. 掛載原生 hover gridcell 並尋找回覆鈕；若無獨立回覆鈕則依序走「更多(...)選單」與「長按氣泡選單」備援
     const findReplyBtn = () => {
       const gc = msgEl.querySelector('div[role="gridcell"]');
       if (!gc) return null;
       const btns = Array.from(gc.querySelectorAll('div[role="button"]'));
-      return btns.find((b) => !b.hasAttribute('aria-haspopup')) || btns[1] || null;
+      const byLabel = btns.find((b) => {
+        const label = `${b.getAttribute('aria-label') || ''} ${b.querySelector('svg')?.getAttribute('title') || ''} ${b.textContent || ''}`.trim();
+        return /回覆|Reply/i.test(label);
+      });
+      if (byLabel) return byLabel;
+      return btns.find((b) => !b.hasAttribute('aria-haspopup')) || null;
+    };
+
+    const findMoreMenuBtn = () => {
+      const gc = msgEl.querySelector('div[role="gridcell"]');
+      if (!gc) return null;
+      const btns = Array.from(gc.querySelectorAll('div[role="button"][aria-haspopup]'));
+      return btns.find((b) => {
+        const label = `${b.getAttribute('aria-label') || ''} ${b.querySelector('svg')?.getAttribute('title') || ''}`.trim();
+        return /更多|More/i.test(label) || Boolean(b.querySelector('svg[title]'));
+      }) || null;
     };
 
     const findReplyMenuItem = (existingMenus) => {
@@ -4401,17 +4424,31 @@
     const hasReactProps = Boolean(d2 && Object.keys(d2).some((k) => k.startsWith('__reactProps$')));
     const hoverWaitMs = !hasReactProps && 'ontouchstart' in window ? 80 : 500;
     let replyBtn = findReplyBtn();
-    if (!replyBtn) {
+    if (!replyBtn && !deviceNeedsLongPress) {
       hoverMessageRow(msgEl);
-      replyBtn = await waitForElement(findReplyBtn, hoverWaitMs, 20);
+      replyBtn = await waitForElement(() => findReplyBtn() || findMoreMenuBtn(), hoverWaitMs, 20);
+      // 若找到的是「更多(...)」按鈕而非直接回覆鈕，點開選單再找「回覆」
+      if (replyBtn && replyBtn !== findReplyBtn()) {
+        const moreBtn = replyBtn;
+        replyBtn = null;
+        const existingMenus = new Set(document.querySelectorAll('div[role="menu"], div[role="dialog"]'));
+        document.documentElement.classList.add('tcf-hide-native-menu');
+        try {
+          simulateRealClick(moreBtn, !ankiState.open);
+          replyBtn = await waitForElement(() => findReplyMenuItem(existingMenus), 650, 20);
+        } finally {
+          document.documentElement.classList.remove('tcf-hide-native-menu');
+        }
+      }
     }
 
     if (!replyBtn) {
       const existingMenus = new Set(document.querySelectorAll('div[role="menu"], div[role="dialog"]'));
       document.documentElement.classList.add('tcf-hide-native-menu');
       try {
-        await triggerLongPressFallback(msgEl, existingMenus);
-        replyBtn = await waitForElement(() => findReplyMenuItem(existingMenus), 650, 20);
+        await triggerLongPressFallback(msgEl, existingMenus, () => findReplyMenuItem(existingMenus) || findNewReactionMenu(existingMenus));
+        replyBtn = await waitForElement(() => findReplyMenuItem(existingMenus), 700, 20);
+        if (replyBtn) deviceNeedsLongPress = true;
       } finally {
         document.documentElement.classList.remove('tcf-hide-native-menu');
       }
