@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         threads-fast-chat
 // @namespace    https://local.threads-fast-chat/
-// @version      0.5.44
+// @version      0.5.45
 // @description  Threads 網頁版聊天室加速（支援電腦與 iPhone Safari）：常駐一鍵表情列、🃏 Anki 字卡刷貼文模式（快捷鍵 1~6 選表情 + R 打字回覆 + 0ms 瞬切背景送出）、滑鼠懸停預覽、自動背景預載 0 閃動。
 // @author       Local
 // @match        https://www.threads.com/*
@@ -21,7 +21,7 @@
   'use strict';
 
   // ==================== 設定區 ====================
-  const SCRIPT_VERSION = '0.5.44';
+  const SCRIPT_VERSION = '0.5.45';
   const DEFAULT_EMOJIS = ['❤️', '🤣', '🔥', '👀', '🫠', '👍'];
   const STORAGE_KEYS = {
     fastMode: 'tcf_fast_mode',
@@ -1971,71 +1971,13 @@
     return NaN;
   }
 
-  function getMessageVirtualRow(msgEl, grid) {
-    let row = msgEl;
-    while (row && row.parentElement && row.parentElement !== grid && !row.hasAttribute('data-virtualized')) {
-      row = row.parentElement;
-    }
-    return row;
-  }
-
-  function hasTimeSeparatorBetween(elA, elB, grid) {
-    if (!elA || !elB || !grid) return false;
-    const rowA = getMessageVirtualRow(elA, grid);
-    const rowB = getMessageVirtualRow(elB, grid);
-    if (!rowA || !rowB || rowA === rowB) return false;
-    for (let cur = rowA.nextElementSibling, hops = 0; cur && cur !== rowB && hops < 12; cur = cur.nextElementSibling, hops++) {
-      if (cur.querySelector('div[data-message-id^="mid."]')) continue;
-      if (cur.querySelector('time')) return true;
-      const text = (cur.textContent || '').trim();
-      if (text && text.length <= 42 && Number.isFinite(parseThreadTimeLabel(text))) return true;
-    }
-    return false;
-  }
-
-  function getDomAdjacentInfo(msgEl, senderInfo, isPlainText, grid) {
-    if (!msgEl || !grid || senderInfo?.sentByViewer !== false) return {};
-    const msgs = Array.from(grid.querySelectorAll('div[data-message-id^="mid."]'));
-    const idx = msgs.indexOf(msgEl);
-    if (idx < 0) return {};
-
-    const result = {};
-    // 若為純文字，往前找緊貼且中間沒有時間分隔線的同一對方訊息
-    if (isPlainText && idx > 0) {
-      const prevEl = msgs[idx - 1];
-      const prevId = prevEl?.getAttribute('data-message-id');
-      if (prevId && !hasTimeSeparatorBetween(prevEl, msgEl, grid)) {
-        const prevSender = getDomMessageSender(prevEl);
-        if (prevSender.sentByViewer === false) {
-          result.prevSameSenderId = prevId;
-        }
-      }
-    }
-
-    // 往後找緊貼且中間沒有時間分隔線的連續對方純文字訊息（最多 10 則）
-    const attachedIds = [];
-    let anchorEl = msgEl;
-    for (let i = idx + 1; i < msgs.length && attachedIds.length < 10; i++) {
-      const nextEl = msgs[i];
-      const nextId = nextEl?.getAttribute('data-message-id');
-      if (!nextId) break;
-      if (hasTimeSeparatorBetween(anchorEl, nextEl, grid)) break;
-      if (nextEl.querySelector('a[href*="/post/"]')) break;
-      const rawNext = (nextEl.textContent || '').trim();
-      if (/已回覆|回覆了|replied/i.test(rawNext)) break;
-      const nextSender = getDomMessageSender(nextEl);
-      if (nextSender.sentByViewer !== false) break;
-      attachedIds.push(nextId);
-      anchorEl = nextEl;
-    }
-    if (attachedIds.length) result.attachedMessageIds = attachedIds;
-    return result;
-  }
-
   function getDomMessageTimestamp(msgEl, grid) {
     if (!msgEl || !grid) return undefined;
     // 從 msgEl 所屬的虛擬列往上/往前找最近一個不含 data-message-id 的時間分隔列
-    const row = getMessageVirtualRow(msgEl, grid);
+    let row = msgEl;
+    while (row.parentElement && row.parentElement !== grid && !row.hasAttribute('data-virtualized')) {
+      row = row.parentElement;
+    }
     for (let prev = row.previousElementSibling, hops = 0; prev && hops < 25; prev = prev.previousElementSibling, hops++) {
       if (prev.querySelector('div[data-message-id^="mid."]')) continue;
       const t = prev.querySelector('time');
@@ -2090,9 +2032,11 @@
     const repliedToMessageId = nativeReplyTarget?.messageId;
     const ownReaction = nativeData ? getOwnNativeReaction(nativeData) : undefined;
 
-    // 偵測此訊息是否為「回覆某則訊息/貼文」（Threads 繁中可能是「你已回覆」「已回覆」「回覆了」）
+    // 偵測此訊息是否為「回覆某則訊息/貼文」（有原生資料時直接看 repliedToMessageId，避免文字內容誤判）
     const rawMsgText = (msgEl.textContent || '').trim();
-    const isReplyMessage = Boolean(repliedToMessageId) || /已回覆|回覆了|replied/i.test(rawMsgText);
+    const isReplyMessage = nativeData
+      ? Boolean(repliedToMessageId)
+      : (Boolean(repliedToMessageId) || /已回覆|回覆了|replied/i.test(rawMsgText));
 
     // 若原生資料明確標示本則為純文字訊息（例如回覆別人的貼文），DOM 抓到的貼文連結屬於被回覆目標，非本則新轉發的貼文
     let repliedTo = nativeReplyTarget ? { ...nativeReplyTarget } : null;
@@ -2186,9 +2130,6 @@
       }
     }
 
-    const isPlainTextMsg = posts.length === 0 && !isReplyMessage;
-    const domAdjacent = getDomAdjacentInfo(msgEl, senderInfo, isPlainTextMsg, grid);
-
     return {
       key: `${threadId}::${messageId}`,
       threadId,
@@ -2206,8 +2147,6 @@
       ...(ownReaction?.reaction_timestamp_ms ? { processedAt: Number(ownReaction.reaction_timestamp_ms) } : {}),
       repliedToMessageId,
       ...(repliedTo ? { repliedTo } : {}),
-      ...(domAdjacent.prevSameSenderId ? { prevSameSenderId: domAdjacent.prevSameSenderId } : {}),
-      ...(domAdjacent.attachedMessageIds?.length ? { attachedMessageIds: domAdjacent.attachedMessageIds } : {}),
       isReplyMessage,
       ...(isReplyMessage && !repliedToMessageId ? { replyRawText: rawMsgText.slice(0, 300) } : {}),
       ...(replyMeta ? { replyMeta } : {}),
@@ -3720,67 +3659,11 @@
       return (base.post || base.text || base.messageId || base.sender) ? base : null;
     };
 
-    // 第一層：優先使用 DOM 實際相鄰鏈（iPhone 估算時間容易因捲動高度漂移，DOM 緊貼順序 100% 可靠）
-    const domParentByChild = new Map();
-    for (const row of rows) {
-      if (row.sentByViewer !== false) continue;
-      const isAnchor = Boolean((row.hasPost && row.posts?.length) || row.isReplyMessage);
-      for (const cid of row.attachedMessageIds || []) {
-        if (!cid || cid === row.messageId) continue;
-        if (isAnchor || !domParentByChild.has(cid)) {
-          domParentByChild.set(cid, row.messageId);
-        }
-      }
-      const isPlain = !(row.hasPost && row.posts?.length) && !row.isReplyMessage;
-      if (isPlain && row.prevSameSenderId && row.prevSameSenderId !== row.messageId && !domParentByChild.has(row.messageId)) {
-        domParentByChild.set(row.messageId, row.prevSameSenderId);
-      }
-    }
-
-    const resolveDomChainRoot = (startId) => {
-      let cur = startId;
-      const visited = new Set([cur]);
-      for (let hops = 0; hops < 20; hops++) {
-        const next = domParentByChild.get(cur);
-        if (!next || visited.has(next)) break;
-        const parentRow = rowById.get(next);
-        if (!parentRow || parentRow.sentByViewer === true) break;
-        visited.add(next);
-        cur = next;
-        // 遇到貼文或回覆就停在這裡當鏈頭
-        if ((parentRow.hasPost && parentRow.posts?.length) || parentRow.isReplyMessage) break;
-      }
-      return cur;
-    };
-
-    const domChildrenByRoot = new Map();
-    const consumedByDomChain = new Set();
-    const chronological = [...rows].sort((a, b) => messageTime(a) - messageTime(b));
-
-    for (const row of chronological) {
-      if (!isAnkiSourceCard(row)) continue;
-      const isPlain = !(row.hasPost && row.posts?.length) && !row.isReplyMessage;
-      if (!isPlain) continue;
-      const rootId = resolveDomChainRoot(row.messageId);
-      if (rootId === row.messageId) continue;
-      const rootRow = rowById.get(rootId);
-      if (!rootRow) continue;
-      // 若鏈頭是已壓縮且已處理的舊貼文，直接消耗掉這則附屬純文字，不再跳出重複卡
-      if (!isAnkiSourceCard(rootRow)) {
-        if (rootRow.processedAt || isAnkiCardHandled(rootRow)) {
-          consumedByDomChain.add(row.messageId);
-        }
-        continue;
-      }
-      consumedByDomChain.add(row.messageId);
-      if (!domChildrenByRoot.has(rootId)) domChildrenByRoot.set(rootId, []);
-      domChildrenByRoot.get(rootId).push(row);
-    }
-
-    // 第二層：按時間由舊到新分群（補齊跨捲動邊界的連續純文字）：
+    // 按時間由舊到新分群：
     // 1. 對方貼文/回覆後面 3 分鐘內連續補的純文字全部併入同一張卡的 followingText
     // 2. 對方單獨連續傳的純文字（1~N 句，間隔 <= 3 分鐘）合併成一張純文字卡，以最後一句作為操作目標
     const MERGE_WINDOW_MS = 180_000;
+    const chronological = [...rows].sort((a, b) => messageTime(a) - messageTime(b));
     const groupedCards = [];
     let activeGroup = null;
 
@@ -3804,25 +3687,7 @@
       groupedCards.push(card);
     };
 
-    const appendChildToGroup = (group, child) => {
-      if (!group.groupedMessageIds.includes(child.messageId)) {
-        group.groupedMessageIds.push(child.messageId);
-      }
-      const childTime = messageTime(child);
-      if (childTime > group.lastTime) group.lastTime = childTime;
-      if (isAnkiCardHandled(child)) group.groupHandled = true;
-      if (group.cardType === 'text') {
-        if (child.text) group.textLines.push(child.text);
-        group.card = child;
-        group.reactions = Array.from(new Set([...group.reactions, ...(child.reactions || [])]));
-      } else {
-        if (child.text) group.followingLines.push(child.text);
-        group.followingReactions = Array.from(new Set([...group.followingReactions, ...(child.reactions || [])]));
-      }
-    };
-
     for (const row of chronological) {
-      if (consumedByDomChain.has(row.messageId)) continue;
       if (row.sentByViewer === true || !isAnkiSourceCard(row)) {
         if (activeGroup) {
           finalizeGroup(activeGroup);
@@ -3845,9 +3710,19 @@
       );
 
       if (activeGroup && isPlainText && sameSender && withinWindow) {
-        appendChildToGroup(activeGroup, row);
-        for (const child of domChildrenByRoot.get(row.messageId) || []) {
-          appendChildToGroup(activeGroup, child);
+        activeGroup.groupedMessageIds.push(row.messageId);
+        activeGroup.lastTime = rowTime;
+        if (isAnkiCardHandled(row)) activeGroup.groupHandled = true;
+        if (activeGroup.cardType === 'text') {
+          if (row.text) activeGroup.textLines.push(row.text);
+          // 連續純文字以最後一句當互動目標（對最後一句按表情/回覆最自然）
+          activeGroup.card = row;
+          const mergedReactions = new Set([...activeGroup.reactions, ...(row.reactions || [])]);
+          activeGroup.reactions = Array.from(mergedReactions);
+        } else {
+          if (row.text) activeGroup.followingLines.push(row.text);
+          const mergedFollow = new Set([...activeGroup.followingReactions, ...(row.reactions || [])]);
+          activeGroup.followingReactions = Array.from(mergedFollow);
         }
         continue;
       }
@@ -3870,9 +3745,6 @@
         groupHandled: isAnkiCardHandled(row),
         repliedTo,
       };
-      for (const child of domChildrenByRoot.get(row.messageId) || []) {
-        appendChildToGroup(activeGroup, child);
-      }
     }
     if (activeGroup) finalizeGroup(activeGroup);
 
@@ -4313,24 +4185,42 @@
     return Array.from(grid.querySelectorAll('[data-virtualized]')).find((element) => {
       for (let fiber = getReactFiber(element); fiber && fiber.stateNode !== grid; fiber = fiber.return) {
         if (fiber.key === messageId) return true;
+        if (fiber.memoizedProps?.item?.as_micg_interface?.message_id === messageId) return true;
       }
       return false;
     });
   }
 
-  async function ensureMessageElementVisible(card) {
+  async function ensureMessageElementVisible(card, list = null) {
     const grid = getMessageGrid();
     if (!grid) return null;
     const selector = `div[data-message-id="${CSS.escape(card.messageId)}"]`;
     const existing = grid.querySelector(selector);
     if (existing) return existing;
 
-    // 未掛載的訊息仍有以 messageId 為 React key 的虛擬列。
+    // 1. 未掛載的訊息仍有以 messageId 為 React key / item prop 的虛擬列。
     const slot = findMessageSlot(grid, card.messageId);
-    if (!slot) return null;
-    grid.scrollTop += slot.getBoundingClientRect().top - grid.getBoundingClientRect().top - grid.clientHeight / 3;
-    grid.dispatchEvent(new Event('scroll', { bubbles: true }));
-    return waitForElement(() => grid.querySelector(selector), 500, 30);
+    if (slot) {
+      grid.scrollTop += slot.getBoundingClientRect().top - grid.getBoundingClientRect().top - grid.clientHeight / 3;
+      grid.dispatchEvent(new Event('scroll', { bubbles: true }));
+      const mounted = await waitForElement(() => grid.querySelector(selector), 1200, 30);
+      if (mounted) return mounted;
+    }
+
+    // 2. 若 React list 裡確實有這則訊息，依索引比例先跳到附近位置觸發虛擬列表掛載
+    const items = list?.items;
+    if (Array.isArray(items) && items.length) {
+      const idx = items.findIndex((item) => item.as_micg_interface?.message_id === card.messageId);
+      if (idx >= 0) {
+        const ratio = items.length > 1 ? idx / (items.length - 1) : 1;
+        const maxScroll = Math.max(0, grid.scrollHeight - grid.clientHeight);
+        grid.scrollTop = Math.round(maxScroll * ratio);
+        grid.dispatchEvent(new Event('scroll', { bubbles: true }));
+        const mounted = await waitForElement(() => grid.querySelector(selector), 900, 35);
+        if (mounted) return mounted;
+      }
+    }
+    return null;
   }
 
   async function findMessageElementByScroll(grid, card, active) {
@@ -4396,11 +4286,15 @@
       if (list.items.some((item) => item.as_micg_interface?.message_id === card.messageId)) break;
       const oldest = Number(list.items[0]?.as_micg_interface?.timestamp_ms);
       const targetTime = card.sentAt || Date.parse(card.timestamp);
-      if (targetTime && oldest < targetTime) break;
+      if (targetTime && oldest && oldest < targetTime - 60_000) break;
       setAnkiStatus(`往前找原始訊息（第 ${page} 頁）…`);
       list = await loadOlderAnkiPage(grid, active);
     }
-    return active() ? ensureMessageElementVisible(card) : null;
+    if (!active()) return null;
+    const viaReact = await ensureMessageElementVisible(card, list);
+    if (viaReact || !active()) return viaReact;
+    // React 虛擬列沒命中或尚未掛載時，自動退回捲動掃描備援，避免直接報「找不到訊息位置」
+    return findMessageElementByScroll(grid, card, active);
   }
 
   async function jumpToAnkiMessage(card) {
