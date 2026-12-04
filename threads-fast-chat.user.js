@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         threads-fast-chat
 // @namespace    https://local.threads-fast-chat/
-// @version      0.5.46
+// @version      0.5.47
 // @description  Threads 網頁版聊天室加速（支援電腦與 iPhone Safari）：常駐一鍵表情列、🃏 Anki 字卡刷貼文模式（快捷鍵 1~6 選表情 + R 打字回覆 + 0ms 瞬切背景送出）、滑鼠懸停預覽、自動背景預載 0 閃動。
 // @author       Local
 // @match        https://www.threads.com/*
@@ -21,7 +21,7 @@
   'use strict';
 
   // ==================== 設定區 ====================
-  const SCRIPT_VERSION = '0.5.46';
+  const SCRIPT_VERSION = '0.5.47';
   const DEFAULT_EMOJIS = ['❤️', '🤣', '🔥', '👀', '🫠', '👍'];
   const STORAGE_KEYS = {
     fastMode: 'tcf_fast_mode',
@@ -1157,14 +1157,62 @@
     document.documentElement.classList.toggle('tcf-hide-emoji-bars', !state.showEmojiBar);
   }
 
-  // ==================== 一鍵表情符號觸發邏輯 ====================
-  function invokeReactHoverProps(el) {
-    if (!el) return;
+  function getReactPropsOf(el) {
+    if (!el) return null;
     try {
       const propKey = Object.keys(el).find((k) => k.startsWith('__reactProps$'));
-      if (!propKey) return;
-      const props = el[propKey];
-      if (!props) return;
+      return propKey ? el[propKey] : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function hasReactPropsInMessage(msgEl) {
+    if (!msgEl) return false;
+    const d1 = msgEl.firstElementChild;
+    const d2 = d1?.firstElementChild;
+    if (getReactPropsOf(msgEl) || getReactPropsOf(d1) || getReactPropsOf(d2)) return true;
+    return Boolean(getReactFiber(msgEl));
+  }
+
+  function findMessageBubbleEl(msgEl) {
+    if (!msgEl) return null;
+    const messageId = msgEl.getAttribute('data-message-id');
+    const nativeData = messageId ? getNativeMessageData(msgEl, messageId) : null;
+    const isReply = nativeData
+      ? Boolean(nativeData.message?.replied_to_message?.__ref)
+      : /已回覆|回覆了|replied/i.test((msgEl.textContent || '').trim());
+
+    // 一般轉發貼文（非回覆）優先鎖定貼文卡片
+    if (!isReply) {
+      const postLink = msgEl.querySelector('a[href*="/post/"]');
+      if (postLink) return postLink;
+    }
+
+    // 回覆訊息或純文字：排除上方「已回覆你」標題、引用預覽貼文連結與我們注入的表情列，取最底下實際訊息氣泡文字
+    const spans = Array.from(msgEl.querySelectorAll('span[dir="auto"]')).filter((s) => {
+      if (s.closest('[data-tcf-bar="1"], div[role="gridcell"]')) return false;
+      if (isReply && s.closest('a[href*="/post/"]')) return false;
+      const t = (s.textContent || '').trim();
+      if (!t) return false;
+      if (isReply && /^(你)?已回覆|回覆了|replied/i.test(t)) return false;
+      return true;
+    });
+    if (spans.length) return spans[spans.length - 1];
+
+    return (
+      msgEl.querySelector('a[href*="/post/"]') ||
+      msgEl.firstElementChild?.firstElementChild?.firstElementChild ||
+      msgEl
+    );
+  }
+
+  // ==================== 一鍵表情符號觸發邏輯 ====================
+  function invokeReactHoverProps(el) {
+    const props = getReactPropsOf(el);
+    if (!props) return false;
+    let invoked = false;
+    try {
       const fakeEvt = {
         target: el,
         currentTarget: el,
@@ -1174,39 +1222,83 @@
         stopPropagation() {},
         persist() {},
       };
-      if (typeof props.onPointerEnter === 'function') props.onPointerEnter({ ...fakeEvt, type: 'pointerenter', pointerType: 'mouse' });
-      if (typeof props.onMouseEnter === 'function') props.onMouseEnter({ ...fakeEvt, type: 'mouseenter' });
-      if (typeof props.onMouseOver === 'function') props.onMouseOver({ ...fakeEvt, type: 'mouseover' });
+      if (typeof props.onPointerEnter === 'function') {
+        props.onPointerEnter({ ...fakeEvt, type: 'pointerenter', pointerType: 'mouse' });
+        invoked = true;
+      }
+      if (typeof props.onPointerOver === 'function') {
+        props.onPointerOver({ ...fakeEvt, type: 'pointerover', pointerType: 'mouse' });
+        invoked = true;
+      }
+      if (typeof props.onPointerMove === 'function') {
+        props.onPointerMove({ ...fakeEvt, type: 'pointermove', pointerType: 'mouse' });
+        invoked = true;
+      }
+      if (typeof props.onMouseEnter === 'function') {
+        props.onMouseEnter({ ...fakeEvt, type: 'mouseenter' });
+        invoked = true;
+      }
+      if (typeof props.onMouseOver === 'function') {
+        props.onMouseOver({ ...fakeEvt, type: 'mouseover' });
+        invoked = true;
+      }
     } catch {}
+    return invoked;
   }
 
   function hoverMessageRow(msgEl) {
-    // 實測 Threads 的 hover 監聽掛在 d2 (div[data-message-id] > div > div)
-    // 1. 直接呼叫 React __reactProps$ 的 onMouseEnter/onPointerEnter（在 iPhone Safari 無滑鼠環境下也能 1ms 同步喚醒 gridcell！）
-    const d1 = msgEl?.firstElementChild;
+    if (!msgEl) return;
+    // 1. 直接呼叫 React __reactProps$ 的 onMouseEnter/onPointerEnter：
+    //    一般貼文掛在 d2/d3，但「對方回覆貼文」多了上方引用預覽區，hover 監聽常掛在實際回覆氣泡的祖先節點上，
+    //    因此一併掃描 msgEl → 氣泡祖先鏈 與 msgEl 內部所有含 hover prop 的容器（排除表情列、連結與 gridcell）。
+    const bubbleEl = findMessageBubbleEl(msgEl);
+    const candidates = new Set();
+    const d1 = msgEl.firstElementChild;
     const d2 = d1?.firstElementChild;
     const d3 = d2?.firstElementChild;
-    invokeReactHoverProps(d2);
-    invokeReactHoverProps(d3);
+    if (d1) candidates.add(d1);
+    if (d2) candidates.add(d2);
+    if (d3) candidates.add(d3);
+    for (let cur = bubbleEl; cur && cur !== msgEl; cur = cur.parentElement) {
+      candidates.add(cur);
+    }
+    candidates.add(msgEl);
+    msgEl.querySelectorAll('div').forEach((div) => {
+      if (div.closest('[data-tcf-bar="1"], a[href*="/post/"], a[href*="/@"], div[role="gridcell"]')) return;
+      const p = getReactPropsOf(div);
+      if (
+        p &&
+        (typeof p.onPointerEnter === 'function' ||
+          typeof p.onPointerOver === 'function' ||
+          typeof p.onMouseEnter === 'function' ||
+          typeof p.onMouseOver === 'function')
+      ) {
+        candidates.add(div);
+      }
+    });
+    for (const el of candidates) {
+      invokeReactHoverProps(el);
+    }
 
-    // 2. 同時派發標準冒泡 mouseover/pointerover 雙重保險
-    const target = d3 || d2;
-    if (!target) return;
-    const rect = target.getBoundingClientRect();
-    const cx = rect.left + Math.min(rect.width / 2, 40);
-    const cy = rect.top + Math.min(rect.height / 2, 20);
-    const opts = {
-      bubbles: true,
-      cancelable: true,
-      clientX: cx,
-      clientY: cy,
-      relatedTarget: document.body,
-      pointerType: 'mouse',
-      isPrimary: true,
-    };
-    target.dispatchEvent(new PointerEvent('pointerover', opts));
-    target.dispatchEvent(new MouseEvent('mouseover', opts));
-    target.dispatchEvent(new MouseEvent('mousemove', opts));
+    // 2. 同時對實際氣泡與訊息容器派發標準冒泡 mouseover/pointerover 雙重保險
+    const dispatchTargets = Array.from(new Set([bubbleEl, d3 || d2].filter(Boolean)));
+    for (const target of dispatchTargets) {
+      const rect = target.getBoundingClientRect();
+      const cx = rect.left + Math.min(rect.width / 2, 40);
+      const cy = rect.top + Math.min(rect.height / 2, 20);
+      const opts = {
+        bubbles: true,
+        cancelable: true,
+        clientX: cx,
+        clientY: cy,
+        relatedTarget: document.body,
+        pointerType: 'mouse',
+        isPrimary: true,
+      };
+      target.dispatchEvent(new PointerEvent('pointerover', opts));
+      target.dispatchEvent(new MouseEvent('mouseover', opts));
+      target.dispatchEvent(new MouseEvent('mousemove', opts));
+    }
   }
 
   function simulateRealClick(el, shouldFocus = true) {
@@ -1271,17 +1363,8 @@
 
   async function triggerLongPressFallback(msgEl, existingMenus, menuReadyCheck = null) {
     // 行動版 iOS Safari 備援：派發真正的 TouchEvent + PointerEvent 長按，於選單一出現就立刻結束等待
-    // 優先打在貼文卡片或實際文字氣泡正中央，避免純文字/回覆訊息長按到空白處喚不出選單
-    const textSpan = msgEl
-      ? Array.from(msgEl.querySelectorAll('span[dir="auto"]')).find(
-          (s) => !s.closest('[data-tcf-bar="1"], div[role="gridcell"]') && (s.textContent || '').trim()
-        )
-      : null;
-    const target =
-      msgEl?.querySelector('a[href*="/post/"]') ||
-      textSpan ||
-      msgEl?.firstElementChild?.firstElementChild?.firstElementChild ||
-      msgEl;
+    // 使用與 hoverMessageRow 相同的實際氣泡定位，避免在「回覆貼文」上誤點上方標題或引用預覽區
+    const target = findMessageBubbleEl(msgEl);
     if (!target) return;
     const rect = target.getBoundingClientRect();
     const cx = rect.left + rect.width / 2;
@@ -1363,16 +1446,21 @@
       const findReactBtn = () => {
         const gc = msgEl.querySelector('div[role="gridcell"]');
         if (!gc) return null;
-        const dialogBtns = Array.from(gc.querySelectorAll('div[role="button"][aria-haspopup="dialog"]'));
+        const allBtns = Array.from(gc.querySelectorAll('div[role="button"]'));
+        const byLabel = allBtns.find((b) => {
+          const label = `${b.getAttribute('aria-label') || ''} ${b.querySelector('svg')?.getAttribute('title') || ''}`.trim();
+          return /傳達心情|表情|React/i.test(label);
+        });
+        if (byLabel) return byLabel;
+        const dialogBtns = allBtns.filter((b) => b.getAttribute('aria-haspopup') === 'dialog');
         return dialogBtns.find((b) => !b.querySelector('svg[title]')) || dialogBtns[0] || null;
       };
 
-      // 1. 嘗試喚醒 gridcell；若先前已確認此裝置必須長按，直接略過 hover 等待
-      const d2 = msgEl?.firstElementChild?.firstElementChild;
-      const hasReactProps = Boolean(d2 && Object.keys(d2).some((k) => k.startsWith('__reactProps$')));
+      // 1. 嘗試喚醒 gridcell；只要讀得到 React props 就先走 1ms React hover，不再被先前長按紀錄鎖死
+      const hasReactProps = hasReactPropsInMessage(msgEl);
       const hoverWaitMs = !hasReactProps && 'ontouchstart' in window ? 60 : 400;
       let reactBtn = findReactBtn();
-      if (!reactBtn && !deviceNeedsLongPress) {
+      if (!reactBtn && (hasReactProps || !deviceNeedsLongPress)) {
         hoverMessageRow(msgEl);
         reactBtn = await waitForElement(findReactBtn, hoverWaitMs, 10);
       }
@@ -1832,7 +1920,7 @@
     return record;
   }
 
-  function getNativeReplyTarget(data) {
+  function getNativeReplyTarget(data, grid = null) {
     if (!data) return null;
     const { source, viewerIgId, message } = data;
     const repliedMsg = source.get(message.replied_to_message?.__ref);
@@ -1848,20 +1936,45 @@
         ? '你自己'
         : (repliedUser.username ? `@${repliedUser.username}` : getChatPartnerName());
     }
-    const content = source.get(repliedMsg.content?.__ref);
-    if (content?.threads_post_json) {
-      try {
-        const postObj = JSON.parse(content.threads_post_json);
-        const parentRef = source.get(content.parent_post?.__ref);
-        const parentObj = parentRef?.threads_post_json ? JSON.parse(parentRef.threads_post_json) : null;
-        const post = buildPostRecordFromObj(postObj, parentObj);
-        if (post) target.post = post;
-      } catch (error) {
-        console.warn('[ThreadsFastChat] replied post JSON invalid:', error);
+
+    const extractFromContent = (content) => {
+      if (!content) return;
+      if (!target.post && content.threads_post_json) {
+        try {
+          const postObj = JSON.parse(content.threads_post_json);
+          const parentRef = source.get(content.parent_post?.__ref);
+          const parentObj = parentRef?.threads_post_json ? JSON.parse(parentRef.threads_post_json) : null;
+          const post = buildPostRecordFromObj(postObj, parentObj);
+          if (post) target.post = post;
+        } catch (error) {
+          console.warn('[ThreadsFastChat] replied post JSON invalid:', error);
+        }
       }
-    }
-    if (content?.text_body) {
-      target.text = content.text_body.trim().slice(0, 500);
+      if (!target.text && content.text_body) {
+        target.text = content.text_body.trim().slice(0, 500);
+      }
+    };
+
+    extractFromContent(source.get(repliedMsg.content?.__ref));
+
+    // 若 replied_to_message 精簡物件未含完整內容，從已載入的 React 歷史列表反查該 messageId 的完整訊息
+    if (!target.post && !target.text && target.messageId) {
+      const list = (grid || getMessageGrid()) ? getNativeHistoryList(grid || getMessageGrid()) : null;
+      const fullItem = list?.items?.find((it) => it.as_micg_interface?.message_id === target.messageId);
+      const fullMsgRef = fullItem && source.get(fullItem.__id)?.as_micg_interface?.__ref;
+      const fullMsg = fullMsgRef ? source.get(fullMsgRef) : null;
+      if (fullMsg) {
+        extractFromContent(source.get(fullMsg.content?.__ref));
+        if (typeof target.sentByViewer !== 'boolean') {
+          const fullUser = source.get(fullMsg.sender?.__ref);
+          if (fullUser?.igid) {
+            target.sentByViewer = String(fullUser.igid) === String(viewerIgId);
+            target.sender = target.sentByViewer
+              ? '你自己'
+              : (fullUser.username ? `@${fullUser.username}` : getChatPartnerName());
+          }
+        }
+      }
     }
     return target;
   }
@@ -2110,7 +2223,7 @@
       : undefined;
 
     let replyMeta;
-    if (isReplyMessage && !repliedToMessageId) {
+    if (isReplyMessage && (!repliedToMessageId || (!repliedTo?.post && !repliedTo?.text))) {
       const replyCodes = Array.from(
         new Set(
           Array.from(msgEl.querySelectorAll('a[href*="/post/"]'))
@@ -4383,7 +4496,7 @@
     const data = getNativeMessageData(msgEl, messageId);
     const list = grid && getNativeHistoryList(grid);
     const hasNative = Boolean(data && list);
-    // 1. 掛載原生 hover gridcell 並尋找回覆鈕；若無獨立回覆鈕則依序走「更多(...)選單」與「長按氣泡選單」備援
+    // 1. 掛載原生 hover gridcell 並點擊回覆鈕（與 triggerQuickReaction 完全共用 React hover + 氣泡長按邏輯）
     const findReplyBtn = () => {
       const gc = msgEl.querySelector('div[role="gridcell"]');
       if (!gc) return null;
@@ -4393,17 +4506,7 @@
         return /回覆|Reply/i.test(label);
       });
       if (byLabel) return byLabel;
-      return btns.find((b) => !b.hasAttribute('aria-haspopup')) || null;
-    };
-
-    const findMoreMenuBtn = () => {
-      const gc = msgEl.querySelector('div[role="gridcell"]');
-      if (!gc) return null;
-      const btns = Array.from(gc.querySelectorAll('div[role="button"][aria-haspopup]'));
-      return btns.find((b) => {
-        const label = `${b.getAttribute('aria-label') || ''} ${b.querySelector('svg')?.getAttribute('title') || ''}`.trim();
-        return /更多|More/i.test(label) || Boolean(b.querySelector('svg[title]'));
-      }) || null;
+      return btns.find((b) => !b.hasAttribute('aria-haspopup')) || btns[1] || null;
     };
 
     const findReplyMenuItem = (existingMenus) => {
@@ -4420,26 +4523,12 @@
       return null;
     };
 
-    const d2 = msgEl?.firstElementChild?.firstElementChild;
-    const hasReactProps = Boolean(d2 && Object.keys(d2).some((k) => k.startsWith('__reactProps$')));
+    const hasReactProps = hasReactPropsInMessage(msgEl);
     const hoverWaitMs = !hasReactProps && 'ontouchstart' in window ? 80 : 500;
     let replyBtn = findReplyBtn();
-    if (!replyBtn && !deviceNeedsLongPress) {
+    if (!replyBtn && (hasReactProps || !deviceNeedsLongPress)) {
       hoverMessageRow(msgEl);
-      replyBtn = await waitForElement(() => findReplyBtn() || findMoreMenuBtn(), hoverWaitMs, 20);
-      // 若找到的是「更多(...)」按鈕而非直接回覆鈕，點開選單再找「回覆」
-      if (replyBtn && replyBtn !== findReplyBtn()) {
-        const moreBtn = replyBtn;
-        replyBtn = null;
-        const existingMenus = new Set(document.querySelectorAll('div[role="menu"], div[role="dialog"]'));
-        document.documentElement.classList.add('tcf-hide-native-menu');
-        try {
-          simulateRealClick(moreBtn, !ankiState.open);
-          replyBtn = await waitForElement(() => findReplyMenuItem(existingMenus), 650, 20);
-        } finally {
-          document.documentElement.classList.remove('tcf-hide-native-menu');
-        }
-      }
+      replyBtn = await waitForElement(findReplyBtn, hoverWaitMs, 20);
     }
 
     if (!replyBtn) {
