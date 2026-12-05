@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         threads-fast-chat
 // @namespace    https://local.threads-fast-chat/
-// @version      0.5.47
+// @version      0.5.48
 // @description  Threads 網頁版聊天室加速（支援電腦與 iPhone Safari）：常駐一鍵表情列、🃏 Anki 字卡刷貼文模式（快捷鍵 1~6 選表情 + R 打字回覆 + 0ms 瞬切背景送出）、滑鼠懸停預覽、自動背景預載 0 閃動。
 // @author       Local
 // @match        https://www.threads.com/*
@@ -21,7 +21,7 @@
   'use strict';
 
   // ==================== 設定區 ====================
-  const SCRIPT_VERSION = '0.5.47';
+  const SCRIPT_VERSION = '0.5.48';
   const DEFAULT_EMOJIS = ['❤️', '🤣', '🔥', '👀', '🫠', '👍'];
   const STORAGE_KEYS = {
     fastMode: 'tcf_fast_mode',
@@ -1012,8 +1012,11 @@
   }
 
   function compactProcessedCard(row) {
-    const { key, threadId, messageId, sentAt, capturedAt, ownReaction, repliedByMe, processedAt } = row;
-    return { key, threadId, messageId, sentAt, capturedAt, ownReaction, repliedByMe, processedAt };
+    const { key, threadId, messageId, sentAt, capturedAt, ownReaction, repliedByMe, processedAt, nextMessageId } = row;
+    return {
+      key, threadId, messageId, sentAt, capturedAt, ownReaction, repliedByMe, processedAt,
+      ...(nextMessageId ? { nextMessageId } : {}),
+    };
   }
 
   function messageTime(row) {
@@ -2115,6 +2118,36 @@
     return undefined;
   }
 
+  // 畫面上緊接在此訊息下方、中間沒有時間分隔線的下一則訊息 ID（供貼文與接續文字合併，不依賴估算時間）
+  function getDomNextMessageId(msgEl, grid) {
+    if (!msgEl || !grid) return '';
+    const msgs = Array.from(grid.querySelectorAll('div[data-message-id^="mid."]'));
+    const idx = msgs.indexOf(msgEl);
+    const nextEl = idx >= 0 ? msgs[idx + 1] : null;
+    const nextId = nextEl?.getAttribute('data-message-id') || '';
+    if (!nextId) return '';
+    const toRow = (el) => {
+      let row = el;
+      while (row.parentElement && row.parentElement !== grid && !row.hasAttribute('data-virtualized')) {
+        row = row.parentElement;
+      }
+      return row;
+    };
+    const rowA = toRow(msgEl);
+    const rowB = toRow(nextEl);
+    if (rowA !== rowB) {
+      let cur = rowA.nextElementSibling;
+      for (let hops = 0; cur && cur !== rowB && hops < 12; cur = cur.nextElementSibling, hops++) {
+        if (cur.querySelector('div[data-message-id^="mid."]')) continue;
+        if (cur.querySelector('time')) return '';
+        const text = (cur.textContent || '').trim();
+        if (text && text.length <= 42 && Number.isFinite(parseThreadTimeLabel(text))) return '';
+      }
+      if (cur !== rowB) return '';
+    }
+    return nextId;
+  }
+
   function extractMessageRecord(msgEl, threadId) {
     const messageId = msgEl.getAttribute('data-message-id');
     if (!messageId) return null;
@@ -2215,6 +2248,7 @@
     // 原生資料：接續訊息有自己的表情就視為已處理；畫面推測：分不出是誰按的，只記錄供卡片標示
     const followingOwnReaction = followingText && nativeData ? getFollowingOwnReaction(nativeData) : undefined;
     const followingReactions = followingText && !nativeData ? getDomFollowingReactions(msgEl, grid) : [];
+    const nextMessageId = posts.length && senderInfo.sentByViewer === false ? getDomNextMessageId(msgEl, grid) : '';
     const domSentAt = nativeData ? undefined : getDomMessageTimestamp(msgEl, grid);
     const baseSentAt = Number(nativeData?.item.as_micg_interface.timestamp_ms) || Date.parse(timestamp) || domSentAt;
     // 同時間分隔線下用 bottomOffset 微調毫秒差，確保由新到舊排序穩定
@@ -2271,6 +2305,7 @@
       isReplyMessage,
       ...(isReplyMessage && !repliedToMessageId ? { replyRawText: rawMsgText.slice(0, 300) } : {}),
       ...(replyMeta ? { replyMeta } : {}),
+      ...(nextMessageId ? { nextMessageId } : {}),
       bottomOffset,
       timestamp,
       sentAt,
@@ -3788,6 +3823,46 @@
     const groupedCards = [];
     let activeGroup = null;
 
+    // 3. 貼文正下方緊接的對方純文字（DOM 相鄰、無時間分隔線）直接併入該貼文，不看估算時間
+    //    iPhone 讀不到原生時間時，估算時間可能錯位，造成接續文字被拆成獨立卡而重複跳出
+    const isPlainRow = (row) => !(row.hasPost && row.posts?.length) && !row.isReplyMessage;
+    const followerOfPost = new Map();
+    const droppedFollowers = new Set();
+    for (const parent of rows) {
+      const child = parent.nextMessageId ? rowById.get(parent.nextMessageId) : null;
+      if (!child || child.sentByViewer !== false || !isAnkiSourceCard(child) || !isPlainRow(child)) continue;
+      if (child.senderId && parent.senderId && child.senderId !== parent.senderId) continue;
+      if (isAnkiSourceCard(parent) && parent.hasPost && parent.posts?.length) {
+        followerOfPost.set(child.messageId, parent.messageId);
+      } else if (!isAnkiSourceCard(parent) && isAnkiCardHandled(parent)) {
+        // 貼文已壓縮成「已處理」精簡紀錄：接續文字跟著視為已處理，不再單獨成卡
+        droppedFollowers.add(child.messageId);
+      }
+    }
+    const followersByPost = new Map();
+    for (const row of chronological) {
+      const parentId = followerOfPost.get(row.messageId);
+      if (!parentId) continue;
+      if (!followersByPost.has(parentId)) followersByPost.set(parentId, []);
+      followersByPost.get(parentId).push(row);
+    }
+
+    const appendToGroup = (group, row) => {
+      if (!group.groupedMessageIds.includes(row.messageId)) group.groupedMessageIds.push(row.messageId);
+      const rowTime = messageTime(row);
+      if (rowTime > group.lastTime) group.lastTime = rowTime;
+      if (isAnkiCardHandled(row)) group.groupHandled = true;
+      if (group.cardType === 'text') {
+        if (row.text) group.textLines.push(row.text);
+        // 連續純文字以最後一句當互動目標（對最後一句按表情/回覆最自然）
+        group.card = row;
+        group.reactions = Array.from(new Set([...group.reactions, ...(row.reactions || [])]));
+      } else {
+        if (row.text) group.followingLines.push(row.text);
+        group.followingReactions = Array.from(new Set([...group.followingReactions, ...(row.reactions || [])]));
+      }
+    };
+
     const finalizeGroup = (group) => {
       if (!group) return;
       const baseCard = group.card;
@@ -3809,6 +3884,8 @@
     };
 
     for (const row of chronological) {
+      // 已由 DOM 相鄰關係併入貼文（或隨已處理貼文略過）的接續文字，不參與時間分群
+      if (followerOfPost.has(row.messageId) || droppedFollowers.has(row.messageId)) continue;
       if (row.sentByViewer === true || !isAnkiSourceCard(row)) {
         if (activeGroup) {
           finalizeGroup(activeGroup);
@@ -3831,20 +3908,7 @@
       );
 
       if (activeGroup && isPlainText && sameSender && withinWindow) {
-        activeGroup.groupedMessageIds.push(row.messageId);
-        activeGroup.lastTime = rowTime;
-        if (isAnkiCardHandled(row)) activeGroup.groupHandled = true;
-        if (activeGroup.cardType === 'text') {
-          if (row.text) activeGroup.textLines.push(row.text);
-          // 連續純文字以最後一句當互動目標（對最後一句按表情/回覆最自然）
-          activeGroup.card = row;
-          const mergedReactions = new Set([...activeGroup.reactions, ...(row.reactions || [])]);
-          activeGroup.reactions = Array.from(mergedReactions);
-        } else {
-          if (row.text) activeGroup.followingLines.push(row.text);
-          const mergedFollow = new Set([...activeGroup.followingReactions, ...(row.reactions || [])]);
-          activeGroup.followingReactions = Array.from(mergedFollow);
-        }
+        appendToGroup(activeGroup, row);
         continue;
       }
 
@@ -3866,6 +3930,9 @@
         groupHandled: isAnkiCardHandled(row),
         repliedTo,
       };
+      for (const follower of followersByPost.get(row.messageId) || []) {
+        appendToGroup(activeGroup, follower);
+      }
     }
     if (activeGroup) finalizeGroup(activeGroup);
 
