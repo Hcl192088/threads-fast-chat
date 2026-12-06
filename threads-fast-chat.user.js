@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         threads-fast-chat
 // @namespace    https://local.threads-fast-chat/
-// @version      0.5.48
+// @version      0.5.49
 // @description  Threads 網頁版聊天室加速（支援電腦與 iPhone Safari）：常駐一鍵表情列、🃏 Anki 字卡刷貼文模式（快捷鍵 1~6 選表情 + R 打字回覆 + 0ms 瞬切背景送出）、滑鼠懸停預覽、自動背景預載 0 閃動。
 // @author       Local
 // @match        https://www.threads.com/*
@@ -21,7 +21,7 @@
   'use strict';
 
   // ==================== 設定區 ====================
-  const SCRIPT_VERSION = '0.5.48';
+  const SCRIPT_VERSION = '0.5.49';
   const DEFAULT_EMOJIS = ['❤️', '🤣', '🔥', '👀', '🫠', '👍'];
   const STORAGE_KEYS = {
     fastMode: 'tcf_fast_mode',
@@ -991,6 +991,10 @@
             if (rec.ownReaction === undefined && rec.hasReaction === false && previous?.ownReaction) {
               delete updated.ownReaction;
             }
+            // 若本次已無接續文字，清掉舊快取殘留的 followingOwnReaction（避免把回覆訊息的表情誤繼承為本卡已處理）
+            if (!rec.followingText && previous?.followingOwnReaction) {
+              delete updated.followingOwnReaction;
+            }
             if (isAnkiCardHandled(updated)) {
               updated.processedAt = previous?.processedAt || rec.processedAt || Date.now();
             } else {
@@ -1863,7 +1867,10 @@
     if (!(elapsed >= 0 && elapsed <= 60_000) || next.sender_fbid !== message.sender_fbid) return '';
 
     const nextRef = source.get(nextItem.__id)?.as_micg_interface?.__ref;
-    const content = source.get(source.get(nextRef)?.content?.__ref);
+    const nextMessage = source.get(nextRef);
+    // 下一則若是「回覆特定訊息」（replied_to_message 存在），它會獨立成為回覆卡片，不可併成上一則貼文的接續文字
+    if (!nextMessage || nextMessage.replied_to_message?.__ref) return '';
+    const content = source.get(nextMessage.content?.__ref);
     return content?.__typename === 'THMessageTextContent' ? content.text_body?.trim().slice(0, 500) || '' : '';
   }
 
@@ -3863,18 +3870,23 @@
       }
     };
 
+    // 舊快取防護：若緊接在後的訊息本身是「回覆訊息」，不可沿用舊版誤抓的 baseCard.followingText / followingOwnReaction
+    const hasReplyNext = (row) => Boolean(row?.nextMessageId && rowById.get(row.nextMessageId)?.isReplyMessage);
+
     const finalizeGroup = (group) => {
       if (!group) return;
       const baseCard = group.card;
+      const ignoreBaseFollowing = hasReplyNext(baseCard);
       const followingText = group.followingLines.length
         ? group.followingLines.join('\n')
-        : (baseCard.followingText || '');
+        : (ignoreBaseFollowing ? '' : (baseCard.followingText || ''));
       const card = {
         ...baseCard,
         cardType: group.cardType,
         groupedMessageIds: group.groupedMessageIds,
         textLines: group.textLines,
         followingText,
+        ...(ignoreBaseFollowing ? { followingOwnReaction: '' } : {}),
         followingReactions: group.followingReactions,
         reactions: group.reactions,
         groupHandled: group.groupHandled,
@@ -3917,6 +3929,7 @@
         ? 'post'
         : (row.isReplyMessage ? 'reply' : 'text');
       const repliedTo = cardType === 'reply' ? resolveReplyTarget(row) : null;
+      const ignoreBaseFollowing = hasReplyNext(row);
       activeGroup = {
         card: row,
         cardType,
@@ -3925,9 +3938,9 @@
         groupedMessageIds: [row.messageId],
         textLines: cardType === 'text' && row.text ? [row.text] : [],
         followingLines: [],
-        followingReactions: [...(row.followingReactions || [])],
+        followingReactions: ignoreBaseFollowing ? [] : [...(row.followingReactions || [])],
         reactions: [...(row.reactions || [])],
-        groupHandled: isAnkiCardHandled(row),
+        groupHandled: isAnkiCardHandled(ignoreBaseFollowing ? { ...row, followingOwnReaction: '' } : row),
         repliedTo,
       };
       for (const follower of followersByPost.get(row.messageId) || []) {
