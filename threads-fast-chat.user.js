@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         threads-fast-chat
 // @namespace    https://local.threads-fast-chat/
-// @version      0.5.49
+// @version      0.5.50
 // @description  Threads 網頁版聊天室加速（支援電腦與 iPhone Safari）：常駐一鍵表情列、🃏 Anki 字卡刷貼文模式（快捷鍵 1~6 選表情 + R 打字回覆 + 0ms 瞬切背景送出）、滑鼠懸停預覽、自動背景預載 0 閃動。
 // @author       Local
 // @match        https://www.threads.com/*
@@ -21,7 +21,7 @@
   'use strict';
 
   // ==================== 設定區 ====================
-  const SCRIPT_VERSION = '0.5.49';
+  const SCRIPT_VERSION = '0.5.50';
   const DEFAULT_EMOJIS = ['❤️', '🤣', '🔥', '👀', '🫠', '👍'];
   const STORAGE_KEYS = {
     fastMode: 'tcf_fast_mode',
@@ -1864,7 +1864,7 @@
     const { source, message, item, nextItem } = data;
     const next = nextItem.as_micg_interface;
     const elapsed = Number(next?.timestamp_ms) - Number(item.as_micg_interface.timestamp_ms);
-    if (!(elapsed >= 0 && elapsed <= 60_000) || next.sender_fbid !== message.sender_fbid) return '';
+    if (!(elapsed >= 0 && elapsed <= 180_000) || next.sender_fbid !== message.sender_fbid) return '';
 
     const nextRef = source.get(nextItem.__id)?.as_micg_interface?.__ref;
     const nextMessage = source.get(nextRef);
@@ -1872,6 +1872,21 @@
     if (!nextMessage || nextMessage.replied_to_message?.__ref) return '';
     const content = source.get(nextMessage.content?.__ref);
     return content?.__typename === 'THMessageTextContent' ? content.text_body?.trim().slice(0, 500) || '' : '';
+  }
+
+  // 從 Relay 原生資料取得緊接在後的同一人純文字訊息 ID（不受虛擬列表 DOM 截斷影響）
+  function getNativeNextMessageId(data) {
+    if (!data?.nextItem) return '';
+    const { source, message, item, nextItem } = data;
+    const next = nextItem.as_micg_interface;
+    if (!next?.message_id || next.sender_fbid !== message.sender_fbid) return '';
+    const elapsed = Number(next.timestamp_ms) - Number(item.as_micg_interface.timestamp_ms);
+    if (!(elapsed >= 0 && elapsed <= 15 * 60_000)) return '';
+    const nextRef = source.get(nextItem.__id)?.as_micg_interface?.__ref;
+    const nextMessage = source.get(nextRef);
+    if (!nextMessage || nextMessage.replied_to_message?.__ref) return '';
+    const content = source.get(nextMessage.content?.__ref);
+    return content?.__typename === 'THMessageTextContent' ? next.message_id : '';
   }
 
   function getOwnNativeReaction(data) {
@@ -1911,17 +1926,31 @@
   function buildPostRecordFromObj(postObj, parentObj) {
     const summary = summarizePostObj(postObj);
     if (!summary) return null;
+    const media = extractMediaFromPostObj(postObj, true);
     const url = summary.author && summary.code
       ? `${location.origin}/${summary.author}/post/${summary.code}`
       : (summary.code ? `${location.origin}/post/${summary.code}` : '');
+    const quotedRaw = postObj?.text_post_app_info?.share_info?.quoted_post;
+    const quoted = quotedRaw
+      ? {
+          author: quotedRaw.user?.username ? '@' + quotedRaw.user.username : '',
+          text: quotedRaw.caption?.text || '',
+          media: extractMediaFromPostObj(quotedRaw, true),
+        }
+      : null;
     const record = {
       url,
       code: summary.code,
       author: summary.author,
       avatar: summary.avatar,
       excerpt: summary.text,
-      imgUrl: summary.media?.find((m) => m.type === 'image')?.url || '',
-      media: summary.media || [],
+      imgUrl: media.find((m) => m.type === 'image')?.url || '',
+      media,
+      likeCount: summary.likeCount,
+      replyCount: typeof postObj?.text_post_app_info?.direct_reply_count === 'number'
+        ? postObj.text_post_app_info.direct_reply_count
+        : null,
+      ...(quoted ? { quoted } : {}),
     };
     if (parentObj) {
       const parentSummary = summarizePostObj(parentObj);
@@ -2211,6 +2240,43 @@
       repliedTo = { post: posts[0] };
       posts.length = 0;
     } else {
+      // 若 Relay 原生資料含有完整 threads_post_json（特別是限時貼文／幽靈串文，SSR 可能抓不到），將完整全文與媒體併入 posts
+      if (nativeContent?.threads_post_json) {
+        try {
+          const postObj = JSON.parse(nativeContent.threads_post_json);
+          const parentRef = nativeData.source.get(nativeContent.parent_post?.__ref);
+          const parentObj = parentRef?.threads_post_json ? JSON.parse(parentRef.threads_post_json) : null;
+          const nativePost = buildPostRecordFromObj(postObj, parentObj);
+          if (nativePost) {
+            const matchIdx = nativePost.code
+              ? posts.findIndex((p) => extractPostCode(p.url) === nativePost.code)
+              : (posts.length === 1 ? 0 : -1);
+            if (matchIdx >= 0) {
+              const target = posts[matchIdx];
+              posts[matchIdx] = {
+                ...target,
+                url: target.url || nativePost.url,
+                code: nativePost.code || target.code,
+                author: nativePost.author || target.author,
+                avatar: nativePost.avatar || target.avatar,
+                excerpt: (nativePost.excerpt && nativePost.excerpt.length >= (target.excerpt?.length || 0))
+                  ? nativePost.excerpt
+                  : (target.excerpt || nativePost.excerpt || ''),
+                imgUrl: nativePost.imgUrl || target.imgUrl,
+                media: nativePost.media?.length ? nativePost.media : (target.media || []),
+                likeCount: nativePost.likeCount ?? target.likeCount ?? null,
+                replyCount: nativePost.replyCount ?? target.replyCount ?? null,
+                ...(nativePost.quoted ? { quoted: nativePost.quoted } : {}),
+                ...(nativePost.sharedParent ? { sharedParent: nativePost.sharedParent } : {}),
+              };
+            } else if (!posts.length) {
+              posts.push(nativePost);
+            }
+          }
+        } catch (error) {
+          console.warn('[ThreadsFastChat] native post JSON invalid:', error);
+        }
+      }
       prioritizeSharedReply(posts, nativeData);
     }
 
@@ -2255,7 +2321,9 @@
     // 原生資料：接續訊息有自己的表情就視為已處理；畫面推測：分不出是誰按的，只記錄供卡片標示
     const followingOwnReaction = followingText && nativeData ? getFollowingOwnReaction(nativeData) : undefined;
     const followingReactions = followingText && !nativeData ? getDomFollowingReactions(msgEl, grid) : [];
-    const nextMessageId = posts.length && senderInfo.sentByViewer === false ? getDomNextMessageId(msgEl, grid) : '';
+    const nextMessageId = senderInfo.sentByViewer === false
+      ? (nativeData ? (getNativeNextMessageId(nativeData) || getDomNextMessageId(msgEl, grid)) : getDomNextMessageId(msgEl, grid))
+      : '';
     const domSentAt = nativeData ? undefined : getDomMessageTimestamp(msgEl, grid);
     const baseSentAt = Number(nativeData?.item.as_micg_interface.timestamp_ms) || Date.parse(timestamp) || domSentAt;
     // 同時間分隔線下用 bottomOffset 微調毫秒差，確保由新到舊排序穩定
@@ -3060,16 +3128,78 @@
     return { matchedPosts, parentPosts, replies };
   }
 
+  function isGenericThreadsOgText(text) {
+    const s = (text || '').trim();
+    if (!s) return true;
+    return /^(Threads|Log in|登入|Threads\s*[•·|\-–—]\s*(Log in|登入|Say more.*|暢所欲言.*)|Log in\s*[•·|\-–—]\s*Threads|登入\s*[•·|\-–—]\s*Threads)$/i.test(s);
+  }
+
+  function mergePostPreviewData(baseData, fetchedData) {
+    if (!fetchedData) return baseData;
+    if (!baseData) return fetchedData;
+    const isFallback = Boolean(fetchedData.fromFallback);
+    const fetchedText = isGenericThreadsOgText(fetchedData.text) ? '' : (fetchedData.text || '').trim();
+    const baseText = (baseData.text || '').trim();
+    const text = isFallback
+      ? (fetchedText && fetchedText.length > baseText.length ? fetchedText : (baseText || fetchedText))
+      : (fetchedText || baseText);
+    const media = fetchedData.media?.length ? fetchedData.media : (baseData.media || []);
+    return {
+      ...baseData,
+      ...fetchedData,
+      author: fetchedData.author || baseData.author || '',
+      avatar: fetchedData.avatar || baseData.avatar || '',
+      text,
+      media,
+      likeCount: typeof fetchedData.likeCount === 'number' ? fetchedData.likeCount : (baseData.likeCount ?? null),
+      replyCount: typeof fetchedData.replyCount === 'number' ? fetchedData.replyCount : (baseData.replyCount ?? null),
+      parentPosts: fetchedData.parentPosts?.length ? fetchedData.parentPosts : (baseData.parentPosts || []),
+      quoted: fetchedData.quoted || baseData.quoted || null,
+      replies: fetchedData.replies?.length ? fetchedData.replies : (baseData.replies || []),
+      fullLoaded: true,
+    };
+  }
+
+  function findFallbackPostByAuthorInJson(root, authorHandle) {
+    const targetUser = (authorHandle || '').replace(/^@/, '').toLowerCase();
+    const candidates = [];
+    const walk = (node, depth = 0) => {
+      if (!node || typeof node !== 'object' || depth > 28) return;
+      if (Array.isArray(node)) {
+        for (let i = 0; i < node.length; i++) walk(node[i], depth + 1);
+        return;
+      }
+      const user = node.user?.username?.toLowerCase?.();
+      const hasContent = Boolean(node.caption?.text || node.image_versions2 || node.video_versions || node.carousel_media);
+      const looksLikeGhostOrPost = Boolean(
+        node.text_post_app_info ||
+        node.ghost_post_status != null ||
+        node.is_ghost_post ||
+        node.ephemeral_expiration_time != null ||
+        node.code
+      );
+      if (hasContent && looksLikeGhostOrPost && (!targetUser || user === targetUser)) {
+        candidates.push(node);
+      }
+      const keys = Object.keys(node);
+      for (let i = 0; i < keys.length; i++) walk(node[keys[i]], depth + 1);
+    };
+    walk(root, 0);
+    return candidates;
+  }
+
   function parseThreadsPostHtml(html, postUrl) {
     const code = extractPostCode(postUrl);
+    const authorMatch = postUrl.match(/\/@([^/]+)\/post\//);
+    const urlAuthor = authorMatch ? authorMatch[1] : '';
     const doc = new DOMParser().parseFromString(html, 'text/html');
 
     const allMatchedPosts = [];
     let foundParents = [];
     const allRepliesMap = new Map();
+    const scripts = Array.from(doc.querySelectorAll('script[type="application/json"]'));
 
     if (code) {
-      const scripts = doc.querySelectorAll('script[type="application/json"]');
       for (const s of scripts) {
         const raw = s.textContent;
         if (!raw || (!raw.includes(code) && !raw.includes('reply_threads'))) continue;
@@ -3081,6 +3211,21 @@
           for (const r of replies) {
             if (!allRepliesMap.has(r.code)) allRepliesMap.set(r.code, r);
           }
+        } catch {}
+      }
+    }
+
+    // 限時貼文（幽靈串文）在 SSR JSON 裡有時不帶標準 code 匹配，補掃含 ghost_post / text_post_app_info 的同作者貼文物件
+    if (!allMatchedPosts.length && urlAuthor) {
+      const lowerAuthor = urlAuthor.toLowerCase();
+      for (const s of scripts) {
+        const raw = s.textContent;
+        if (!raw || !raw.toLowerCase().includes(lowerAuthor)) continue;
+        if (!raw.includes('text_post_app_info') && !raw.includes('ghost_post') && !raw.includes('caption')) continue;
+        try {
+          const json = JSON.parse(raw);
+          const found = findFallbackPostByAuthorInJson(json, urlAuthor);
+          if (found.length) allMatchedPosts.push(...found);
         } catch {}
       }
     }
@@ -3133,7 +3278,6 @@
       doc.querySelector('meta[property="og:video:secure_url"]')?.getAttribute('content') ||
       doc.querySelector('meta[property="og:video"]')?.getAttribute('content') ||
       '';
-    const authorMatch = postUrl.match(/\/@([^/]+)\/post\//);
     const ogImgIsAvatar = isAvatarUrl(ogImg);
     const fallbackMedia = [];
     if (ogVid) {
@@ -3141,17 +3285,20 @@
     } else if (ogImg && !ogImgIsAvatar) {
       fallbackMedia.push({ type: 'image', url: ogImg });
     }
+    const cleanDesc = isGenericThreadsOgText(ogDesc) ? '' : ogDesc.trim();
+    const cleanTitle = isGenericThreadsOgText(ogTitle) ? '' : ogTitle.trim();
     return {
       url: postUrl,
-      author: authorMatch ? '@' + authorMatch[1] : ogTitle,
+      author: urlAuthor ? '@' + urlAuthor : cleanTitle,
       avatar: ogImgIsAvatar ? ogImg : '',
-      text: ogDesc || ogTitle,
+      text: cleanDesc || cleanTitle,
       media: fallbackMedia,
       likeCount: null,
       replyCount: null,
       parentPosts: [],
       quoted: null,
       replies: [],
+      fromFallback: true,
       fullLoaded: true,
     };
   }
@@ -3162,18 +3309,31 @@
 
     const task = (async () => {
       try {
-        // 移除追蹤參數，帶上標準 HTML 導航標頭讓 Threads 回傳完整 SSR JSON（含影片、多圖與原貼文串）
+        const fetchHtml = async (targetUrl) => {
+          const res = await fetch(targetUrl, {
+            credentials: 'include',
+            headers: {
+              Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            },
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return res.text();
+        };
+        // 先移除追蹤參數抓取標準 SSR JSON；若為限時貼文導致降級且原網址帶 query，再以完整網址重試一次
         const cleanUrl = postUrl.split('?')[0];
-        const res = await fetch(cleanUrl, {
-          credentials: 'include',
-          headers: {
-            Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          },
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const html = await res.text();
-        const parsed = parseThreadsPostHtml(html, postUrl);
-        postPreviewCache.set(postUrl, parsed);
+        let parsed = parseThreadsPostHtml(await fetchHtml(cleanUrl), postUrl);
+        if (parsed.fromFallback && postUrl !== cleanUrl) {
+          try {
+            const retryParsed = parseThreadsPostHtml(await fetchHtml(postUrl), postUrl);
+            if (!retryParsed.fromFallback || retryParsed.text || retryParsed.media.length) {
+              parsed = retryParsed;
+            }
+          } catch {}
+        }
+        // 空降級結果不寫進快取，避免永久鎖死後續重試
+        if (!parsed.fromFallback || parsed.text || parsed.media.length) {
+          postPreviewCache.set(postUrl, parsed);
+        }
         return parsed;
       } catch (err) {
         console.warn('[ThreadsFastChat] preview fetch failed:', err);
@@ -3336,13 +3496,14 @@
     }
 
     // 先 0ms 顯示現有摘要，不白屏
-    renderHoverPreview(extractInstantPreviewFromLink(linkEl), true);
+    const instantData = extractInstantPreviewFromLink(linkEl);
+    renderHoverPreview(instantData, true);
     box.classList.add('tcf-visible');
 
     const fullData = await fetchPostPreview(url);
-    // 確認使用者還停在同一個連結或預覽窗上才更新
-    if (fullData && box.classList.contains('tcf-visible') && activeHoverLink === linkEl) {
-      renderHoverPreview(fullData, false);
+    // 確認使用者還停在同一個連結或預覽窗上才更新（以 merge 保留原卡片摘要與圖影，避免限時貼文空降級覆蓋內容）
+    if (box.classList.contains('tcf-visible') && activeHoverLink === linkEl) {
+      renderHoverPreview(mergePostPreviewData(instantData, fullData), false);
     }
   }
 
@@ -3830,20 +3991,100 @@
     const groupedCards = [];
     let activeGroup = null;
 
-    // 3. 貼文正下方緊接的對方純文字（DOM 相鄰、無時間分隔線）直接併入該貼文，不看估算時間
-    //    iPhone 讀不到原生時間時，估算時間可能錯位，造成接續文字被拆成獨立卡而重複跳出
+    // 3. 貼文正下方緊接的對方純文字（原生相鄰鏈或 DOM 相鄰、無時間分隔線）直接併入該貼文，不看估算時間
+    //    同時從電腦版 Relay 歷史陣列補全舊快取/虛擬列表漏記的相鄰鏈，並支援連續多句（貼文 -> 文字1 -> 文字2）
+    const nativeNextMap = new Map();
+    const nativeHandledPostIds = new Set();
+    const activeGrid = getMessageGrid();
+    const nativeList = activeGrid ? getNativeHistoryList(activeGrid) : null;
+    if (activeGrid && nativeList?.items?.length) {
+      let storeSource = null;
+      let storeViewerIgId = '';
+      let storeMembers = null;
+      for (let fiber = getReactFiber(activeGrid); fiber; fiber = fiber.return) {
+        const props = fiber.memoizedProps;
+        if (props?.['slideThread$key']) storeMembers = props['slideThread$key'].members?.nodes;
+        const env = props?.value?.environment;
+        if (env?.getStore) {
+          storeSource = env.getStore().getSource();
+          const viewerRef = storeSource.get('client:root')?.xdt_text_app_viewer?.__ref;
+          const viewerUserRef = storeSource.get(viewerRef)?.user?.__ref;
+          storeViewerIgId = storeSource.get(viewerUserRef)?.pk || '';
+          if (storeViewerIgId) break;
+        }
+      }
+      if (storeSource) {
+        const items = nativeList.items;
+        for (let i = 0; i < items.length; i++) {
+          const curItem = items[i];
+          const curMeta = curItem?.as_micg_interface;
+          const curId = curMeta?.message_id;
+          if (!curId) continue;
+          const curRef = storeSource.get(curItem.__id)?.as_micg_interface?.__ref;
+          const curMsg = curRef ? storeSource.get(curRef) : null;
+          if (!curMsg) continue;
+          const curUser = storeSource.get(curMsg.sender?.__ref);
+          const curIsViewer = storeViewerIgId && curUser?.igid && String(curUser.igid) === String(storeViewerIgId);
+          if (curIsViewer) continue;
+
+          const curContent = storeSource.get(curMsg.content?.__ref);
+          if (curContent?.__typename && curContent.__typename !== 'THMessageTextContent') {
+            const ownRx = storeViewerIgId
+              ? getOwnNativeReaction({ source: storeSource, viewerIgId: storeViewerIgId, message: curMsg, members: storeMembers })
+              : undefined;
+            if (ownRx?.reaction) nativeHandledPostIds.add(curId);
+          }
+
+          const nextItem = items[i + 1];
+          const nextMeta = nextItem?.as_micg_interface;
+          if (!nextMeta?.message_id || nextMeta.sender_fbid !== curMeta.sender_fbid) continue;
+          const dt = Number(nextMeta.timestamp_ms) - Number(curMeta.timestamp_ms);
+          if (!(dt >= 0 && dt <= 15 * 60_000)) continue;
+          const nextRef = storeSource.get(nextItem.__id)?.as_micg_interface?.__ref;
+          const nextMsg = nextRef ? storeSource.get(nextRef) : null;
+          if (!nextMsg || nextMsg.replied_to_message?.__ref) continue;
+          const nextContent = storeSource.get(nextMsg.content?.__ref);
+          if (nextContent?.__typename === 'THMessageTextContent') {
+            nativeNextMap.set(curId, nextMeta.message_id);
+          }
+        }
+      }
+    }
+
     const isPlainRow = (row) => !(row.hasPost && row.posts?.length) && !row.isReplyMessage;
     const followerOfPost = new Map();
     const droppedFollowers = new Set();
+    const collectFollowChain = (startId, parentRow, mode) => {
+      const visited = new Set([startId]);
+      let curId = startId;
+      while (curId) {
+        const curRow = rowById.get(curId);
+        const nextId = curRow?.nextMessageId || nativeNextMap.get(curId) || '';
+        if (!nextId || visited.has(nextId)) break;
+        visited.add(nextId);
+        const child = rowById.get(nextId);
+        if (!child || child.sentByViewer !== false || !isAnkiSourceCard(child) || !isPlainRow(child)) break;
+        if (child.senderId && parentRow?.senderId && child.senderId !== parentRow.senderId) break;
+        if (mode === 'attach') {
+          followerOfPost.set(child.messageId, startId);
+        } else {
+          droppedFollowers.add(child.messageId);
+        }
+        curId = child.messageId;
+      }
+    };
     for (const parent of rows) {
-      const child = parent.nextMessageId ? rowById.get(parent.nextMessageId) : null;
-      if (!child || child.sentByViewer !== false || !isAnkiSourceCard(child) || !isPlainRow(child)) continue;
-      if (child.senderId && parent.senderId && child.senderId !== parent.senderId) continue;
       if (isAnkiSourceCard(parent) && parent.hasPost && parent.posts?.length) {
-        followerOfPost.set(child.messageId, parent.messageId);
+        collectFollowChain(parent.messageId, parent, 'attach');
       } else if (!isAnkiSourceCard(parent) && isAnkiCardHandled(parent)) {
-        // 貼文已壓縮成「已處理」精簡紀錄：接續文字跟著視為已處理，不再單獨成卡
-        droppedFollowers.add(child.messageId);
+        // 貼文已壓縮成「已處理」精簡紀錄：接續文字（含多句）跟著視為已處理，不再單獨成卡
+        collectFollowChain(parent.messageId, parent, 'drop');
+      }
+    }
+    for (const handledPostId of nativeHandledPostIds) {
+      if (!rowById.has(handledPostId)) {
+        // 貼文在畫面上方尚未快取進 IndexedDB 但 Relay 顯示已按表情：緊接其後的接續文字一併略過
+        collectFollowChain(handledPostId, null, 'drop');
       }
     }
     const followersByPost = new Map();
@@ -4344,22 +4585,25 @@
       }
     };
 
-    const cached = primaryPost.url ? postPreviewCache.get(primaryPost.url) : null;
-    let postData = cached || {
+    const basePostData = {
       author: primaryPost.author,
       avatar: primaryPost.avatar || '',
       text: primaryPost.excerpt,
       media: primaryPost.media?.length
         ? primaryPost.media
         : (primaryPost.imgUrl ? [{ type: 'image', url: primaryPost.imgUrl }] : []),
+      likeCount: primaryPost.likeCount ?? null,
+      replyCount: primaryPost.replyCount ?? null,
+      quoted: primaryPost.quoted || null,
     };
+    const cached = primaryPost.url ? postPreviewCache.get(primaryPost.url) : null;
+    let postData = cached ? mergePostPreviewData(basePostData, cached) : basePostData;
     let postLoading = Boolean(primaryPost.url && !cached);
     renderBody(postData, postLoading);
     const tasks = [];
     if (postLoading) {
       tasks.push(fetchPostPreview(primaryPost.url).then((full) => {
-        if (!full) return;
-        postData = full;
+        postData = mergePostPreviewData(basePostData, full);
         postLoading = false;
         renderBody(postData, postLoading, 'reply');
       }));
