@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         threads-fast-chat
 // @namespace    https://local.threads-fast-chat/
-// @version      0.5.52
+// @version      0.5.53
 // @description  Threads 網頁版聊天室加速（支援電腦與 iPhone Safari）：常駐一鍵表情列、🃏 Anki 字卡刷貼文模式（快捷鍵 1~6 選表情 + R 打字回覆 + 0ms 瞬切背景送出）、滑鼠懸停預覽、自動背景預載 0 閃動。
 // @author       Local
 // @match        https://www.threads.com/*
@@ -21,7 +21,7 @@
   'use strict';
 
   // ==================== 設定區 ====================
-  const SCRIPT_VERSION = '0.5.52';
+  const SCRIPT_VERSION = '0.5.53';
   const DEFAULT_EMOJIS = ['❤️', '🤣', '🔥', '👀', '🫠', '👍'];
   const STORAGE_KEYS = {
     fastMode: 'tcf_fast_mode',
@@ -3149,12 +3149,14 @@
     const text = isFallback
       ? (fetchedText && fetchedText.length > baseText.length ? fetchedText : (baseText || fetchedText))
       : (fetchedText || baseText);
-    const media = fetchedData.media?.length ? fetchedData.media : (baseData.media || []);
+    const avatar = fetchedData.avatar || baseData.avatar || '';
+    const media = (fetchedData.media?.length ? fetchedData.media : (baseData.media || []))
+      .filter((item) => item.type !== 'image' || !isAvatarUrl(item.url, avatar));
     return {
       ...baseData,
       ...fetchedData,
       author: fetchedData.author || baseData.author || '',
-      avatar: fetchedData.avatar || baseData.avatar || '',
+      avatar,
       text,
       media,
       likeCount: typeof fetchedData.likeCount === 'number' ? fetchedData.likeCount : (baseData.likeCount ?? null),
@@ -4038,7 +4040,9 @@
             const ownRx = storeViewerIgId
               ? getOwnNativeReaction({ source: storeSource, viewerIgId: storeViewerIgId, message: curMsg, members: storeMembers })
               : undefined;
-            if (ownRx?.reaction || repliedIds.has(curId)) nativeHandledPostIds.add(curId);
+            const cachedPost = rowById.get(curId);
+            const processedPost = curContent.threads_post_json && cachedPost?.processedAt;
+            if (ownRx?.reaction || repliedIds.has(curId) || processedPost) nativeHandledPostIds.add(curId);
           }
 
           const nextItem = items[i + 1];
@@ -4082,7 +4086,7 @@
     for (const parent of rows) {
       if (isAnkiSourceCard(parent) && parent.hasPost && parent.posts?.length) {
         collectFollowChain(parent.messageId, parent, 'attach');
-      } else if (!isAnkiSourceCard(parent) && isAnkiCardHandled(parent)) {
+      } else if (!isAnkiSourceCard(parent) && (isAnkiCardHandled(parent) || nativeHandledPostIds.has(parent.messageId))) {
         // 貼文已壓縮成「已處理」精簡紀錄：接續文字（含多句）跟著視為已處理，不再單獨成卡
         collectFollowChain(parent.messageId, parent, 'drop');
       }
