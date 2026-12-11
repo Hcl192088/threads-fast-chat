@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         threads-fast-chat
 // @namespace    https://local.threads-fast-chat/
-// @version      0.5.50
+// @version      0.5.51
 // @description  Threads 網頁版聊天室加速（支援電腦與 iPhone Safari）：常駐一鍵表情列、🃏 Anki 字卡刷貼文模式（快捷鍵 1~6 選表情 + R 打字回覆 + 0ms 瞬切背景送出）、滑鼠懸停預覽、自動背景預載 0 閃動。
 // @author       Local
 // @match        https://www.threads.com/*
@@ -21,7 +21,7 @@
   'use strict';
 
   // ==================== 設定區 ====================
-  const SCRIPT_VERSION = '0.5.50';
+  const SCRIPT_VERSION = '0.5.51';
   const DEFAULT_EMOJIS = ['❤️', '🤣', '🔥', '👀', '🫠', '👍'];
   const STORAGE_KEYS = {
     fastMode: 'tcf_fast_mode',
@@ -2200,12 +2200,15 @@
 
       const authorMatch = a.getAttribute('href')?.match(/\/@([^/]+)\/post\//);
       const author = authorMatch ? '@' + authorMatch[1] : '';
+      const authorName = authorMatch?.[1].toLowerCase();
       const spans = Array.from(a.querySelectorAll('span[dir="auto"]'))
         .map((s) => s.textContent.trim())
         .filter(Boolean);
       const excerpt = spans.join(' ').slice(0, 260);
-      const img = Array.from(a.querySelectorAll('img')).find(
-        (el) => el.src && !isAvatarUrl(el.src) && (el.getAttribute('aria-hidden') === 'true' || el.alt === '' || el.naturalWidth > 64)
+      const img = Array.from(a.querySelectorAll('img')).find((el) =>
+        el.src && !isAvatarUrl(el.src) &&
+        el.alt.toLowerCase() !== authorName &&
+        (el.getAttribute('aria-hidden') === 'true' || el.alt === '' || el.naturalWidth > 64)
       );
       const imgUrl = img ? img.src : '';
 
@@ -2935,10 +2938,13 @@
     return m ? m[1] : null;
   }
 
-  function isAvatarUrl(url) {
+  function isAvatarUrl(url, profilePicUrl = '') {
     if (!url) return false;
     // Instagram / Threads CDN 中 t51.2885-19 專用存放大頭貼
-    return /t51\.2885-19|\/s150x150\/|\/s100x100\//i.test(url);
+    if (/t51\.2885-19|\/s150x150\/|\/s100x100\//i.test(url)) return true;
+    // 舊卡片的縮圖與作者頭像可能使用同一檔名、不同 CDN 包裝。
+    const filename = url.split(/[?#]/, 1)[0].split('/').pop();
+    return Boolean(profilePicUrl && filename && filename === profilePicUrl.split(/[?#]/, 1)[0].split('/').pop());
   }
 
   function pickBestImage(obj) {
@@ -4591,7 +4597,9 @@
       text: primaryPost.excerpt,
       media: primaryPost.media?.length
         ? primaryPost.media
-        : (primaryPost.imgUrl ? [{ type: 'image', url: primaryPost.imgUrl }] : []),
+        : (primaryPost.imgUrl && !isAvatarUrl(primaryPost.imgUrl, primaryPost.avatar)
+          ? [{ type: 'image', url: primaryPost.imgUrl }]
+          : []),
       likeCount: primaryPost.likeCount ?? null,
       replyCount: primaryPost.replyCount ?? null,
       quoted: primaryPost.quoted || null,
