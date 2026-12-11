@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         threads-fast-chat
 // @namespace    https://local.threads-fast-chat/
-// @version      0.5.51
+// @version      0.5.52
 // @description  Threads 網頁版聊天室加速（支援電腦與 iPhone Safari）：常駐一鍵表情列、🃏 Anki 字卡刷貼文模式（快捷鍵 1~6 選表情 + R 打字回覆 + 0ms 瞬切背景送出）、滑鼠懸停預覽、自動背景預載 0 閃動。
 // @author       Local
 // @match        https://www.threads.com/*
@@ -21,7 +21,7 @@
   'use strict';
 
   // ==================== 設定區 ====================
-  const SCRIPT_VERSION = '0.5.51';
+  const SCRIPT_VERSION = '0.5.52';
   const DEFAULT_EMOJIS = ['❤️', '🤣', '🔥', '👀', '🫠', '👍'];
   const STORAGE_KEYS = {
     fastMode: 'tcf_fast_mode',
@@ -4038,7 +4038,7 @@
             const ownRx = storeViewerIgId
               ? getOwnNativeReaction({ source: storeSource, viewerIgId: storeViewerIgId, message: curMsg, members: storeMembers })
               : undefined;
-            if (ownRx?.reaction) nativeHandledPostIds.add(curId);
+            if (ownRx?.reaction || repliedIds.has(curId)) nativeHandledPostIds.add(curId);
           }
 
           const nextItem = items[i + 1];
@@ -4089,7 +4089,7 @@
     }
     for (const handledPostId of nativeHandledPostIds) {
       if (!rowById.has(handledPostId)) {
-        // 貼文在畫面上方尚未快取進 IndexedDB 但 Relay 顯示已按表情：緊接其後的接續文字一併略過
+        // 原貼文未進快取時，已按表情或已回覆的貼文仍帶走 Relay 相鄰的接續文字。
         collectFollowChain(handledPostId, null, 'drop');
       }
     }
