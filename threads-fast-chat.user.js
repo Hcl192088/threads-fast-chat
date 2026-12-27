@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         threads-fast-chat
 // @namespace    https://local.threads-fast-chat/
-// @version      0.5.53
+// @version      0.5.54
 // @description  Threads 網頁版聊天室加速（支援電腦與 iPhone Safari）：常駐一鍵表情列、🃏 Anki 字卡刷貼文模式（快捷鍵 1~6 選表情 + R 打字回覆 + 0ms 瞬切背景送出）、滑鼠懸停預覽、自動背景預載 0 閃動。
 // @author       Local
 // @match        https://www.threads.com/*
@@ -21,7 +21,7 @@
   'use strict';
 
   // ==================== 設定區 ====================
-  const SCRIPT_VERSION = '0.5.53';
+  const SCRIPT_VERSION = '0.5.54';
   const DEFAULT_EMOJIS = ['❤️', '🤣', '🔥', '👀', '🫠', '👍'];
   const STORAGE_KEYS = {
     fastMode: 'tcf_fast_mode',
@@ -966,13 +966,19 @@
     return dbPromise;
   }
 
-  function isAnkiCardHandled(row) {
+  function isRowDirectlyHandled(row) {
     if (!row) return false;
     if (row.groupHandled) return true;
     if (row.repliedByMe) return true;
     if (row.followingOwnReaction) return true;
     if (typeof row.ownReaction === 'string') return Boolean(row.ownReaction);
     return Boolean(row.hasReaction || row.reactions?.length);
+  }
+
+  function isAnkiCardHandled(row) {
+    if (!row) return false;
+    if (row.parentHandled) return true;
+    return isRowDirectlyHandled(row);
   }
 
   async function saveMessagesBatch(records) {
@@ -1016,9 +1022,10 @@
   }
 
   function compactProcessedCard(row) {
-    const { key, threadId, messageId, sentAt, capturedAt, ownReaction, repliedByMe, processedAt, nextMessageId } = row;
+    const { key, threadId, messageId, sentAt, capturedAt, ownReaction, repliedByMe, parentHandled, processedAt, nextMessageId } = row;
     return {
       key, threadId, messageId, sentAt, capturedAt, ownReaction, repliedByMe, processedAt,
+      ...(parentHandled ? { parentHandled: true } : {}),
       ...(nextMessageId ? { nextMessageId } : {}),
     };
   }
@@ -1543,8 +1550,11 @@
     bar.className = 'tcf-emoji-bar';
     bar.setAttribute('data-tcf-bar', '1');
 
-    // 滑鼠一移到表情列就預熱 hover，讓原生 gridcell 提前掛載
-    bar.addEventListener('pointerenter', () => hoverMessageRow(msgEl));
+    // 滑鼠一移到表情列就預熱 hover，讓原生 gridcell 提前掛載（僅非觸控事件）
+    bar.addEventListener('pointerenter', (e) => {
+      if (e.pointerType === 'touch') return;
+      hoverMessageRow(msgEl);
+    });
     // 攔截 pointerdown/mousedown 冒泡，避免 Meta 全域 outside-click handler 關閉彈窗
     const stopDown = (e) => e.stopPropagation();
     bar.addEventListener('pointerdown', stopDown);
@@ -1561,6 +1571,7 @@
       btn.addEventListener('click', (e) => {
         e.preventDefault();
         e.stopPropagation();
+        hideHoverPreview();
         btn.classList.add('tcf-pop');
         setTimeout(() => btn.classList.remove('tcf-pop'), 150);
         triggerQuickReaction(msgEl, emoji, false);
@@ -1578,6 +1589,7 @@
     moreBtn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
+      hideHoverPreview();
       triggerQuickReaction(msgEl, null, true);
     });
     bar.appendChild(moreBtn);
@@ -3556,6 +3568,9 @@
     hoverListenersBound = true;
 
     document.addEventListener('mouseover', (e) => {
+      // 忽略腳本自己派發的合成 mouseover（如 hoverMessageRow）與純觸控裝置，避免手機點表情列誤彈貼文懸浮視窗
+      if (!e.isTrusted) return;
+      if (window.matchMedia?.('(hover: none) and (pointer: coarse)').matches) return;
       if (state.hoverPreviewMs <= 0) return;
       if (e.target.closest?.('#tcf-hover-preview')) {
         clearTimeout(hoverHideTimer);
@@ -4109,7 +4124,8 @@
       if (!group.groupedMessageIds.includes(row.messageId)) group.groupedMessageIds.push(row.messageId);
       const rowTime = messageTime(row);
       if (rowTime > group.lastTime) group.lastTime = rowTime;
-      if (isAnkiCardHandled(row)) group.groupHandled = true;
+      // 只在接續訊息本身真的被按表情/回覆時才把整組標為已處理，避免先前繼承的 parentHandled 反噬取消表情的主貼文
+      if (isRowDirectlyHandled(row)) group.groupHandled = true;
       if (group.cardType === 'text') {
         if (row.text) group.textLines.push(row.text);
         // 連續純文字以最後一句當互動目標（對最後一句按表情/回覆最自然）
@@ -4199,6 +4215,46 @@
       }
     }
     if (activeGroup) finalizeGroup(activeGroup);
+
+    // 將已判定的接續訊息處理狀態與 Relay 相鄰鏈持久化進 IndexedDB：
+    // 之後即使原貼文不在目前頁面、已被壓縮或不在快取裡，接續訊息本身仍記得已隨貼文處理過，不再單獨跳出。
+    const persistByKey = new Map();
+    const queuePersist = (rec) => {
+      const existing = persistByKey.get(rec.key);
+      persistByKey.set(rec.key, existing ? { ...existing, ...rec } : rec);
+    };
+    const nowTs = Date.now();
+    for (const [curId, nextId] of nativeNextMap.entries()) {
+      const curRow = rowById.get(curId);
+      if (curRow && !curRow.nextMessageId) {
+        curRow.nextMessageId = nextId;
+        queuePersist({ key: curRow.key, threadId, messageId: curId, nextMessageId: nextId });
+      }
+    }
+    for (const droppedId of droppedFollowers) {
+      const child = rowById.get(droppedId);
+      if (child && !child.parentHandled) {
+        child.parentHandled = true;
+        child.processedAt ||= nowTs;
+        queuePersist({ key: child.key, threadId, messageId: droppedId, parentHandled: true, processedAt: child.processedAt });
+      }
+    }
+    for (const card of groupedCards) {
+      if (!isAnkiCardHandled(card) || (card.groupedMessageIds?.length || 0) <= 1) continue;
+      const handledAt = card.processedAt || nowTs;
+      for (const gid of card.groupedMessageIds) {
+        if (!gid || gid === card.messageId) continue;
+        const child = rowById.get(gid);
+        if (child && !child.parentHandled) {
+          child.parentHandled = true;
+          child.processedAt ||= handledAt;
+          queuePersist({ key: child.key, threadId, messageId: gid, parentHandled: true, processedAt: child.processedAt });
+        }
+      }
+    }
+    if (persistByKey.size) {
+      void saveMessagesBatch(Array.from(persistByKey.values()));
+    }
 
     const sourceCards = new Map(groupedCards.map((card) => [card.messageId, card]));
     const handledThisRound = new Set();
@@ -5080,7 +5136,12 @@
           const processed = job.type === 'emoji'
             ? { ownReaction: job.emoji, hasReaction: true, reactions: job.card.reactions }
             : { repliedByMe: true };
-          await saveMessagesBatch([{ key, threadId, messageId, processedAt, ...processed }]);
+          const batchToSave = [{ key, threadId, messageId, processedAt, ...processed }];
+          for (const gid of job.card.groupedMessageIds || []) {
+            if (!gid || gid === messageId) continue;
+            batchToSave.push({ key: `${threadId}:${gid}`, threadId, messageId: gid, parentHandled: true, processedAt });
+          }
+          await saveMessagesBatch(batchToSave);
           ankiState.handledIds.add(job.card.messageId);
           for (const gid of job.card.groupedMessageIds || []) {
             ankiState.handledIds.add(gid);
