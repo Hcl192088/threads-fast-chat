@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         threads-fast-chat
 // @namespace    https://local.threads-fast-chat/
-// @version      0.5.54
+// @version      0.5.55
 // @description  Threads 網頁版聊天室加速（支援電腦與 iPhone Safari）：常駐一鍵表情列、🃏 Anki 字卡刷貼文模式（快捷鍵 1~6 選表情 + R 打字回覆 + 0ms 瞬切背景送出）、滑鼠懸停預覽、自動背景預載 0 閃動。
 // @author       Local
 // @match        https://www.threads.com/*
@@ -21,7 +21,7 @@
   'use strict';
 
   // ==================== 設定區 ====================
-  const SCRIPT_VERSION = '0.5.54';
+  const SCRIPT_VERSION = '0.5.55';
   const DEFAULT_EMOJIS = ['❤️', '🤣', '🔥', '👀', '🫠', '👍'];
   const STORAGE_KEYS = {
     fastMode: 'tcf_fast_mode',
@@ -666,6 +666,19 @@
     .tcf-anki-btn:hover {
       background: rgba(255, 255, 255, 0.16);
     }
+    /* 電腦版：選單外框不影響排版、⋯ 按鈕隱藏，按鈕順序維持 重掃 / 撈近 7 天 / 往前撈 / 僅未處理 */
+    .tcf-anki-menu,
+    .tcf-anki-meta-col {
+      display: contents;
+    }
+    #tcf-anki-more {
+      display: none;
+    }
+    #tcf-anki-resync { order: 1; }
+    #tcf-anki-scan-7d { order: 2; }
+    #tcf-anki-scan { order: 3; }
+    #tcf-anki-filter { order: 4; }
+    #tcf-anki-close { order: 5; }
     .tcf-anki-btn.tcf-active {
       background: #0095f6;
       border-color: #0095f6;
@@ -929,6 +942,127 @@
       }
       .tcf-anki-reply-input {
         font-size: 16px;
+      }
+
+      /* 手機版精簡排版：標題列壓成一行、少用的功能收進 ⋯、上一張/跳過改用左右滑動 */
+      .tcf-anki-hide-m,
+      .tcf-anki-hint,
+      .tcf-anki-emoji-row > .tcf-anki-emoji-group:not(#tcf-anki-emoji-group) {
+        display: none;
+      }
+      .tcf-anki-top {
+        position: relative;
+        flex-wrap: nowrap;
+        padding: 8px 10px;
+        gap: 6px;
+      }
+      .tcf-anki-title {
+        flex: 1 1 auto;
+        min-width: 0;
+        gap: 6px;
+      }
+      #tcf-anki-counter {
+        white-space: nowrap;
+        flex-shrink: 0;
+      }
+      .tcf-anki-meta-col {
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+        line-height: 1.25;
+      }
+      #tcf-anki-version {
+        background: none;
+        padding: 0;
+        font-size: 10px;
+        border-radius: 0;
+      }
+      .tcf-anki-meta-col #tcf-anki-status {
+        font-size: 10px;
+        font-weight: 500;
+        color: #a1a1aa;
+      }
+      .tcf-anki-meta-col #tcf-anki-status:empty {
+        display: none;
+      }
+      .tcf-anki-top-actions {
+        flex-wrap: nowrap;
+        flex-shrink: 0;
+        gap: 4px;
+      }
+      .tcf-anki-top .tcf-anki-btn {
+        padding: 5px 8px;
+        white-space: nowrap;
+      }
+      #tcf-anki-more {
+        display: inline-flex;
+      }
+      #tcf-anki-resync,
+      #tcf-anki-scan-7d,
+      #tcf-anki-scan,
+      #tcf-anki-filter,
+      #tcf-anki-close {
+        order: 0;
+      }
+      .tcf-anki-menu {
+        display: none;
+      }
+      .tcf-anki-top.tcf-menu-open .tcf-anki-menu {
+        display: flex;
+        flex-direction: column;
+        align-items: stretch;
+        gap: 6px;
+        position: absolute;
+        top: calc(100% + 4px);
+        right: 10px;
+        z-index: 5;
+        padding: 8px;
+        background: #1d1d24;
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        border-radius: 12px;
+        box-shadow: 0 10px 30px rgba(0, 0, 0, 0.6);
+      }
+      .tcf-anki-top.tcf-menu-open .tcf-anki-menu .tcf-anki-btn {
+        padding: 8px 12px;
+        font-size: 13px;
+        justify-content: flex-start;
+      }
+      .tcf-anki-card {
+        padding: 10px;
+        gap: 8px;
+      }
+      .tcf-anki-chat-meta {
+        flex-wrap: nowrap;
+        padding: 4px 4px 4px 10px;
+      }
+      .tcf-anki-chat-meta > span:first-child {
+        flex: 1 1 auto;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .tcf-anki-chat-meta > span[data-anki-reaction-badge],
+      .tcf-anki-chat-meta > .tcf-anki-btn {
+        flex-shrink: 0;
+        white-space: nowrap;
+      }
+      .tcf-anki-post-section {
+        padding: 10px;
+        gap: 8px;
+      }
+      .tcf-anki-post-section h3 {
+        font-size: 11.5px;
+      }
+      .tcf-anki-footer {
+        padding: 8px 10px calc(8px + env(safe-area-inset-bottom, 0px));
+        gap: 6px;
+      }
+      .tcf-anki-key-btn {
+        padding: 6px 0;
+      }
+      .tcf-anki-send-btn {
+        padding: 9px 14px;
       }
     }
   `;
@@ -3658,16 +3792,21 @@
       <div class="tcf-anki-shell">
         <div class="tcf-anki-top">
           <div class="tcf-anki-title">
-            <span>🃏 Anki 刷貼文模式</span>
+            <span>🃏<span class="tcf-anki-hide-m"> Anki 刷貼文模式</span></span>
             <span id="tcf-anki-counter" class="tcf-anki-badge">0 / 0</span>
-            <span id="tcf-anki-version" class="tcf-anki-badge" style="opacity:0.7;font-weight:500;">v${SCRIPT_VERSION}</span>
+            <span class="tcf-anki-meta-col">
+              <span id="tcf-anki-version" class="tcf-anki-badge" style="opacity:0.7;font-weight:500;">v${SCRIPT_VERSION}</span>
+            </span>
           </div>
           <div class="tcf-anki-top-actions">
-            <button id="tcf-anki-resync" class="tcf-anki-btn" type="button" title="清除本機快取並以 Threads 目前聊天室狀態重新掃描近 7 天">🔄 重掃同步</button>
             <button id="tcf-anki-scan-7d" class="tcf-anki-btn" type="button" title="自動持續往前掃描直到抓滿近 7 天內所有未處理貼文（可隨時停止）">📅 撈近 7 天</button>
-            <button id="tcf-anki-scan" class="tcf-anki-btn" type="button" title="在背景往前多撈 5 頁未處理貼文加入牌組">⚡ 往前撈 5 頁</button>
-            <button id="tcf-anki-filter" class="tcf-anki-btn tcf-active" type="button" title="切換只看未按表情/未回覆的貼文，或顯示全部貼文">僅未處理</button>
-            <button id="tcf-anki-close" class="tcf-anki-btn" type="button">✕ 關閉</button>
+            <div class="tcf-anki-menu">
+              <button id="tcf-anki-resync" class="tcf-anki-btn" type="button" title="清除本機快取並以 Threads 目前聊天室狀態重新掃描近 7 天">🔄 重掃同步</button>
+              <button id="tcf-anki-scan" class="tcf-anki-btn" type="button" title="在背景往前多撈 5 頁未處理貼文加入牌組">⚡ 往前撈 5 頁</button>
+              <button id="tcf-anki-filter" class="tcf-anki-btn tcf-active" type="button" title="切換只看未按表情/未回覆的貼文，或顯示全部貼文">僅未處理</button>
+            </div>
+            <button id="tcf-anki-more" class="tcf-anki-btn" type="button" title="更多功能">⋯</button>
+            <button id="tcf-anki-close" class="tcf-anki-btn" type="button">✕<span class="tcf-anki-hide-m"> 關閉</span></button>
           </div>
         </div>
         <div class="tcf-anki-progress-bar">
@@ -3684,7 +3823,7 @@
           </div>
           <div class="tcf-anki-reply-row">
             <input id="tcf-anki-reply-input" class="tcf-anki-reply-input" type="text" placeholder="按 R 快速打字回覆這則貼文，按 Enter 送出並切下一張..." />
-            <button id="tcf-anki-send-reply" class="tcf-anki-send-btn" type="button">送出回覆 ↵</button>
+            <button id="tcf-anki-send-reply" class="tcf-anki-send-btn" type="button">送出<span class="tcf-anki-hide-m">回覆 ↵</span></button>
           </div>
           <div class="tcf-anki-hint">
             <span>快捷鍵：<strong>1~6</strong> 選表情並下一張 ｜ <strong>R</strong> 打字回覆 ｜ <strong>Space / →</strong> 跳過 ｜ <strong>←</strong> 上一張 ｜ <strong>O</strong> 開原頁 ｜ <strong>P</strong> 開原貼文</span>
@@ -3755,6 +3894,27 @@
         handler();
       });
     };
+
+    // 手機版精簡排版：狀態文字移到標題列版本號下方、輸入框提示改短（電腦版維持原樣）
+    const isCompactAnki = window.matchMedia?.('(max-width: 768px)').matches;
+    if (isCompactAnki) {
+      const statusEl = document.getElementById('tcf-anki-status');
+      modal.querySelector('.tcf-anki-meta-col')?.appendChild(statusEl);
+      document.getElementById('tcf-anki-reply-input').placeholder = '回覆這則貼文…';
+    }
+
+    // 手機版「⋯」選單：收納重掃同步／往前撈 5 頁／僅未處理，點選項或點外面就收起
+    const topEl = modal.querySelector('.tcf-anki-top');
+    document.getElementById('tcf-anki-more').addEventListener('click', (e) => {
+      e.stopPropagation();
+      topEl.classList.toggle('tcf-menu-open');
+    });
+    modal.querySelector('.tcf-anki-menu').addEventListener('click', () => {
+      topEl.classList.remove('tcf-menu-open');
+    });
+    modal.addEventListener('click', (e) => {
+      if (!e.target.closest?.('.tcf-anki-menu, #tcf-anki-more')) topEl.classList.remove('tcf-menu-open');
+    }, true);
 
     document.getElementById('tcf-anki-close').addEventListener('click', closeAnkiMode);
     bindFastTap(document.getElementById('tcf-anki-prev'), () => {
@@ -4427,7 +4587,7 @@
           <div class="tcf-anki-chat-meta">
             <span>↩️ 回覆訊息：<strong>${escapeHtml(card.sender || '對方')}</strong></span>
             <span data-anki-reaction-badge="1">${reactionBadges}</span>
-            <button id="tcf-anki-jump" class="tcf-anki-btn" type="button">跳到聊天室訊息</button>
+            <button id="tcf-anki-jump" class="tcf-anki-btn" type="button">跳到<span class="tcf-anki-hide-m">聊天室</span>訊息</button>
           </div>
           <section class="tcf-anki-post-section tcf-anki-reply-section">
             <h3>💬 對方的回覆${card.followingReactions?.length ? `　<span class="tcf-anki-done-tag">接續訊息已有表情：${escapeHtml(card.followingReactions.join(' '))}（無法確認是誰按的）</span>` : ''}</h3>
@@ -4443,7 +4603,7 @@
           <div class="tcf-anki-chat-meta">
             <span>💬 訊息：<strong>${escapeHtml(card.sender || '對方')}</strong>${lines.length > 1 ? `（連傳 ${lines.length} 句）` : ''}</span>
             <span data-anki-reaction-badge="1">${reactionBadges}</span>
-            <button id="tcf-anki-jump" class="tcf-anki-btn" type="button">跳到聊天室訊息</button>
+            <button id="tcf-anki-jump" class="tcf-anki-btn" type="button">跳到<span class="tcf-anki-hide-m">聊天室</span>訊息</button>
           </div>
           <section class="tcf-anki-post-section">
             <h3>💬 對方傳的訊息</h3>
@@ -4485,7 +4645,7 @@
             ${avatar ? `<img class="tcf-pv-avatar" src="${escapeHtml(avatar)}" />` : ''}
             <span>${escapeHtml(author)}</span>
           </div>
-          ${url ? `<a class="tcf-anki-btn" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">${linkLabel}</a>` : ''}
+          ${url ? `<a class="tcf-anki-btn" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">↗<span class="tcf-anki-hide-m">${linkLabel.replace(/^↗\s*/, ' ')}</span></a>` : ''}
         </div>`;
       const parentAuthor = parentPreview?.author || sharedParent?.author || 'Threads 貼文';
       const parentAvatar = parentPreview?.avatar || sharedParent?.avatar || '';
@@ -4609,7 +4769,7 @@
           <div class="tcf-anki-chat-meta">
             <span>↩️ 回覆貼文：<strong>${escapeHtml(card.sender || '對方')}</strong></span>
             <span data-anki-reaction-badge="1">${reactionBadgesNow}</span>
-            <button id="tcf-anki-jump" class="tcf-anki-btn" type="button">跳到聊天室訊息</button>
+            <button id="tcf-anki-jump" class="tcf-anki-btn" type="button">跳到<span class="tcf-anki-hide-m">聊天室</span>訊息</button>
           </div>
           <section class="tcf-anki-post-section tcf-anki-reply-section">
             <h3>💬 對方的回覆${card.followingReactions?.length ? `　<span class="tcf-anki-done-tag">接續訊息已有表情：${escapeHtml(card.followingReactions.join(' '))}（無法確認是誰按的）</span>` : ''}</h3>
@@ -4626,7 +4786,7 @@
           <div class="tcf-anki-chat-meta">
             <span>轉發者：<strong>${escapeHtml(card.sender)}</strong> ${card.text ? `「${escapeHtml(card.text.slice(0, 80))}」` : ''}</span>
             <span data-anki-reaction-badge="1">${reactionBadgesNow}</span>
-            <button id="tcf-anki-jump" class="tcf-anki-btn" type="button">跳到聊天室訊息</button>
+            <button id="tcf-anki-jump" class="tcf-anki-btn" type="button">跳到<span class="tcf-anki-hide-m">聊天室</span>訊息</button>
           </div>
           ${followLines.length ? `
             <section class="tcf-anki-post-section">
