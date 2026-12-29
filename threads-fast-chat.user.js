@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         threads-fast-chat
 // @namespace    https://local.threads-fast-chat/
-// @version      0.5.55
+// @version      0.5.56
 // @description  Threads 網頁版聊天室加速（支援電腦與 iPhone Safari）：常駐一鍵表情列、🃏 Anki 字卡刷貼文模式（快捷鍵 1~6 選表情 + R 打字回覆 + 0ms 瞬切背景送出）、滑鼠懸停預覽、自動背景預載 0 閃動。
 // @author       Local
 // @match        https://www.threads.com/*
@@ -21,7 +21,7 @@
   'use strict';
 
   // ==================== 設定區 ====================
-  const SCRIPT_VERSION = '0.5.55';
+  const SCRIPT_VERSION = '0.5.56';
   const DEFAULT_EMOJIS = ['❤️', '🤣', '🔥', '👀', '🫠', '👍'];
   const STORAGE_KEYS = {
     fastMode: 'tcf_fast_mode',
@@ -912,6 +912,8 @@
       }
       .tcf-anki-shell {
         width: 100%;
+        /* 固定滿高：卡片內容長短不同時視窗不會縮放、上下跳動 */
+        height: calc(100dvh - 12px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
         max-height: calc(100dvh - 12px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
         border-radius: 16px;
       }
@@ -965,25 +967,36 @@
         white-space: nowrap;
         flex-shrink: 0;
       }
+      /* 版本號與狀態各固定佔一行（沒狀態也保留位置、太長用…截斷），標題列高度不隨文字變動 */
       .tcf-anki-meta-col {
         display: flex;
         flex-direction: column;
+        flex: 1 1 auto;
         min-width: 0;
-        line-height: 1.25;
+        line-height: 13px;
+      }
+      #tcf-anki-version,
+      .tcf-anki-meta-col #tcf-anki-status {
+        display: block;
+        height: 13px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-size: 10px;
       }
       #tcf-anki-version {
         background: none;
         padding: 0;
-        font-size: 10px;
         border-radius: 0;
       }
       .tcf-anki-meta-col #tcf-anki-status {
-        font-size: 10px;
         font-weight: 500;
         color: #a1a1aa;
       }
-      .tcf-anki-meta-col #tcf-anki-status:empty {
-        display: none;
+      /* 撈近 7 天 ↔ 停止撈取 切換時寬度固定 */
+      .tcf-anki-top #tcf-anki-scan-7d {
+        width: 92px;
+        justify-content: center;
       }
       .tcf-anki-top-actions {
         flex-wrap: nowrap;
@@ -1060,6 +1073,15 @@
       }
       .tcf-anki-key-btn {
         padding: 6px 0;
+      }
+      /* 刷完時表情列與輸入框只隱形不移除，底部高度不變 */
+      #tcf-anki-modal.tcf-anki-finished #tcf-anki-emoji-group {
+        display: grid;
+        visibility: hidden;
+      }
+      #tcf-anki-modal.tcf-anki-finished .tcf-anki-reply-row {
+        display: flex;
+        visibility: hidden;
       }
       .tcf-anki-send-btn {
         padding: 9px 14px;
@@ -1813,7 +1835,10 @@
     if (!el) return;
     const d = getRuntimeDiagnostics();
     const worldText = d.world === 'page' ? '網頁環境' : '隔離環境';
-    el.textContent = `v${SCRIPT_VERSION} · ${worldText} · React ${d.reactVisible ? '✅' : '❌'}`;
+    // 手機標題列空間有限，改用短寫法才能整行顯示不被截斷
+    el.textContent = window.matchMedia?.('(max-width: 768px)').matches
+      ? `v${SCRIPT_VERSION} ${worldText.slice(0, 2)} React${d.reactVisible ? '✅' : '❌'}`
+      : `v${SCRIPT_VERSION} · ${worldText} · React ${d.reactVisible ? '✅' : '❌'}`;
     el.title = `執行環境：${worldText}｜React 資料：${d.reactVisible ? '讀得到' : '讀不到'}｜Meta 全域：${d.pageGlobals ? '有' : '無'}` +
       (d.injectInto ? `｜inject-into：${d.injectInto}` : '');
     console.info('[ThreadsFastChat] runtime diagnostics', d);
