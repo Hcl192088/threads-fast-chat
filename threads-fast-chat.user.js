@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         threads-fast-chat
 // @namespace    https://local.threads-fast-chat/
-// @version      0.5.56
+// @version      0.5.57
 // @description  Threads 網頁版聊天室加速（支援電腦與 iPhone Safari）：常駐一鍵表情列、🃏 Anki 字卡刷貼文模式（快捷鍵 1~6 選表情 + R 打字回覆 + 0ms 瞬切背景送出）、滑鼠懸停預覽、自動背景預載 0 閃動。
 // @author       Local
 // @match        https://www.threads.com/*
@@ -21,7 +21,7 @@
   'use strict';
 
   // ==================== 設定區 ====================
-  const SCRIPT_VERSION = '0.5.56';
+  const SCRIPT_VERSION = '0.5.57';
   const DEFAULT_EMOJIS = ['❤️', '🤣', '🔥', '👀', '🫠', '👍'];
   const STORAGE_KEYS = {
     fastMode: 'tcf_fast_mode',
@@ -3232,6 +3232,9 @@
       avatar: p.user?.profile_pic_url || '',
       text: p.caption?.text || '',
       likeCount: typeof p.like_count === 'number' ? p.like_count : null,
+      replyCount: typeof p.text_post_app_info?.direct_reply_count === 'number'
+        ? p.text_post_app_info.direct_reply_count
+        : null,
       media: extractMediaFromPostObj(p, false),
     };
   }
@@ -4664,6 +4667,14 @@
               .join('')}</div>`
           : '';
 
+      // 愛心／留言數：原貼文、上層留言和分享的留言共用
+      const renderStats = (data) => {
+        const parts = [];
+        if (typeof data?.likeCount === 'number') parts.push(`❤️ ${data.likeCount.toLocaleString()}`);
+        if (typeof data?.replyCount === 'number') parts.push(`💬 ${data.replyCount.toLocaleString()}`);
+        return parts.length ? `<div class="tcf-pv-stats">${parts.map((s) => `<span>${s}</span>`).join('')}</div>` : '';
+      };
+
       const renderPostHeader = (author, avatar, url, linkLabel) => `
         <div class="tcf-anki-post-header">
           <div class="tcf-anki-author">
@@ -4687,6 +4698,7 @@
                 <div class="tcf-pv-parent-label">🧵 ${pIdx === 0 ? '原貼文' : '上層留言'} · ${escapeHtml(pp.author || '')}</div>
                 ${pp.text ? `<div class="tcf-anki-text" style="margin-top:4px;">${escapeHtml(pp.text)}</div>` : ''}
                 ${renderMediaBlock(pp.media, 'tcf-anki-media')}
+                ${renderStats(pp)}
               </div>`
             )
             .join('')
@@ -4697,6 +4709,10 @@
         ${renderPostHeader(parentAuthor, parentAvatar, parentUrl, ancestors.length ? '↗ 開啟上層留言 (P)' : '↗ 開啟原貼文 (P)')}
         ${parentText ? `<div class="tcf-anki-text">${escapeHtml(parentText)}</div>` : ''}
         ${renderMediaBlock(parentPreview ? parentPreview.media : sharedParent.media)}
+        ${renderStats({
+          likeCount: parentPreview?.likeCount ?? sharedParent.likeCount,
+          replyCount: parentPreview?.replyCount ?? sharedParent.replyCount,
+        })}
         ${parentUrl && !parentPreview && !parentLoading ? '<div class="tcf-pv-loading">未取得原貼文的完整媒體</div>' : ''}
       ` : '';
       if (changedPart === 'parent') {
@@ -4714,6 +4730,7 @@
                 <div class="tcf-pv-parent-label">🧵 ${pIdx === 0 ? '原貼文' : '上層留言'} · ${escapeHtml(pp.author || '')}</div>
                 ${pp.text ? `<div style="white-space:pre-wrap;word-break:break-word;">${escapeHtml(pp.text)}</div>` : ''}
                 ${renderMediaBlock(pp.media, 'tcf-pv-media')}
+                ${renderStats(pp)}
               </div>`
             )
             .join('')
@@ -4730,10 +4747,7 @@
              </div>`
           : '';
 
-      const statsParts = [];
-      if (typeof postData.likeCount === 'number') statsParts.push(`❤️ ${postData.likeCount.toLocaleString()}`);
-      if (typeof postData.replyCount === 'number') statsParts.push(`💬 ${postData.replyCount.toLocaleString()}`);
-      const statsHtml = statsParts.length ? `<div class="tcf-pv-stats">${statsParts.map((s) => `<span>${s}</span>`).join('')}</div>` : '';
+      const statsHtml = renderStats(postData);
 
       const allReplies = postData.replies || [];
       const renderReplyItem = (r) => `
