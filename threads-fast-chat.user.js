@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         threads-fast-chat
 // @namespace    https://local.threads-fast-chat/
-// @version      0.5.57
+// @version      0.5.58
 // @description  Threads 網頁版聊天室加速（支援電腦與 iPhone Safari）：常駐一鍵表情列、🃏 Anki 字卡刷貼文模式（快捷鍵 1~6 選表情 + R 打字回覆 + 0ms 瞬切背景送出）、滑鼠懸停預覽、自動背景預載 0 閃動。
 // @author       Local
 // @match        https://www.threads.com/*
@@ -21,7 +21,7 @@
   'use strict';
 
   // ==================== 設定區 ====================
-  const SCRIPT_VERSION = '0.5.57';
+  const SCRIPT_VERSION = '0.5.58';
   const DEFAULT_EMOJIS = ['❤️', '🤣', '🔥', '👀', '🫠', '👍'];
   const STORAGE_KEYS = {
     fastMode: 'tcf_fast_mode',
@@ -1248,6 +1248,34 @@
       console.warn('[ThreadsFastChat] IndexedDB read failed:', err);
       return [];
     }
+  }
+
+  function messageCacheKey(threadId, messageId) {
+    return `${threadId}::${messageId}`;
+  }
+
+  // v0.5.54～0.5.57 曾把接續訊息的「已處理」狀態寫到少一個冒號的 key，產生沒有內容的重複紀錄，
+  // 會蓋掉正常紀錄並切斷貼文與接續文字的相鄰鏈。這裡把狀態併回正確紀錄並刪除重複紀錄。
+  async function repairMisKeyedRows(threadId, rows) {
+    const isMisKeyed = (row) => row.key !== messageCacheKey(threadId, row.messageId);
+    const broken = rows.filter(isMisKeyed);
+    if (!broken.length) return rows;
+    try {
+      await saveMessagesBatch(broken.map(({ messageId, parentHandled, processedAt }) => ({
+        key: messageCacheKey(threadId, messageId), threadId, messageId, parentHandled, processedAt,
+      })));
+      const db = await openDB();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        const store = tx.objectStore(STORE_NAME);
+        for (const row of broken) store.delete(row.key);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    } catch (err) {
+      console.warn('[ThreadsFastChat] repair cache keys failed:', err);
+    }
+    return (await getThreadMessages(threadId)).filter((row) => !isMisKeyed(row));
   }
 
   async function clearThreadCache(threadId) {
@@ -2535,7 +2563,7 @@
     }
 
     return {
-      key: `${threadId}::${messageId}`,
+      key: messageCacheKey(threadId, messageId),
       threadId,
       messageId,
       ...senderInfo,
@@ -4084,7 +4112,7 @@
       if (liveBatch.length) await saveMessagesBatch(liveBatch);
     }
 
-    const cachedRows = await getThreadMessages(threadId);
+    const cachedRows = await repairMisKeyedRows(threadId, await getThreadMessages(threadId));
     const repliedIds = new Map();
     const domReplyTexts = [];
     for (const row of cachedRows) {
@@ -5338,7 +5366,7 @@
           const batchToSave = [{ key, threadId, messageId, processedAt, ...processed }];
           for (const gid of job.card.groupedMessageIds || []) {
             if (!gid || gid === messageId) continue;
-            batchToSave.push({ key: `${threadId}:${gid}`, threadId, messageId: gid, parentHandled: true, processedAt });
+            batchToSave.push({ key: messageCacheKey(threadId, gid), threadId, messageId: gid, parentHandled: true, processedAt });
           }
           await saveMessagesBatch(batchToSave);
           ankiState.handledIds.add(job.card.messageId);
